@@ -1,78 +1,116 @@
 # Skill Issue 95
 
-A Win98-inspired desktop game where files flee your cursor and judge whether you have earned access to them.
+### A deliberately inconvenient retro desktop experience
 
-## Prerequisites
+**Created by Eiman Fatima and Ibrahim Asad**
+
+> Your files are not cooperating. They will run from your cursor, judge your excuses, and demand a genuine smile before letting you open them.
+
+**[Watch the demo](https://youtu.be/A0WFQfZ2m8g?si=pFbcWeRwZoA6HgAV)**
+
+## Screenshot
+
+<!-- Add the project screenshot at skillissue95/assets/ss.png (or ss.jpg). -->
+![Skill Issue 95 screenshot](skillissue95/assets/ss.png)
+
+## About the Game
+
+**Skill Issue 95** is a Windows 98-inspired desktop game in which ordinary files become sarcastic, evasive, and oddly judgmental. Catch an icon, make a convincing case, and satisfy the webcam-powered vibe check to earn access.
+
+The game combines:
+
+- Fleeing file icons with stamina, mood, and flocking physics
+- A local webcam and MediaPipe face-landmark smile check
+- An offline conversational Folder Service
+- Optional Groq, Gemini, or OpenAI-compatible responses
+- A confined sandbox containing only dummy files
+- Undo, reset, wallpaper, scanline, and fake-crash effects
+
+It is meant to be charming, frustrating, and as inconvenient as a badly designed 1995 operating system.
+
+## Requirements
 
 - Windows 10 or 11
-- Python 3.10 or newer (Python 3.12 is verified for this repository)
+- Python 3.10 or newer
 - A webcam for the vibe check
-- Internet access on the first run, unless the MediaPipe model is already installed
+- Internet access for the first-run MediaPipe model download, unless it is already cached
 
-Open PowerShell in the repository directory (the directory containing `pyproject.toml`) before running the commands below.
+Python 3.12 is verified for this repository.
 
-## Local setup and run
+## Run Locally
+
+Open PowerShell in the repository root, then run:
 
 ```powershell
-# Create an isolated Python environment.
+# Create a local virtual environment
 python -m venv .venv
 
-# Allow PowerShell to activate it for this terminal.
+# Allow activation in this PowerShell process
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\.venv\Scripts\Activate.ps1
 
-# Install the app and test dependencies.
+# Install the application and test dependencies
 python -m pip install --upgrade pip
 python -m pip install -e ".[test]"
 
-# Start the game.
+# Launch the game
 python -m skillissue95.main
 ```
 
-The package console entry point is equivalent:
+The installed console command is also available:
 
 ```powershell
 skillissue95
 ```
 
-To start in debug mode:
+### Debug mode
 
 ```powershell
 python -m skillissue95.main --debug
 ```
 
-You should run all commands from the repository root. `--debug` enables the on-screen debug Vibe Meter/HUD.
+Debug mode enables the Vibe Meter/HUD and `F1`, which toggles the vibe-lock override.
 
-## First-run behavior
+## First Launch
 
-On the first launch, if `sandbox_files/` is empty or missing, the app creates it with sample files and copies the pristine contents to `sandbox_backup/`. All game file operations are confined to `sandbox_files/`. The app does not open or modify unrelated files.
+If `sandbox_files/` is empty or missing, Skill Issue 95 creates sample dummy files and a pristine copy in `sandbox_backup/`.
 
-The app downloads the MediaPipe Face Landmarker model on first launch and saves it at:
+All file actions are confined to `sandbox_files/`. The game does not open or modify unrelated user files. F12 restores the sandbox to its backup state.
+
+The MediaPipe model is downloaded on first launch to:
 
 ```text
 %LOCALAPPDATA%\SkillIssue95\face_landmarker.task
 ```
 
-The repository's `face_landmarker.task` file is not used by the app's automatic model path. OpenCV scans camera indices 0–3 using DirectShow and reconnects if the camera is lost. Camera frames stay in memory; they are not saved or sent to the LLM.
+OpenCV tries camera indices `0` through `3` through the Windows DirectShow backend. Camera frames remain in memory and are never saved or sent to the optional LLM.
 
-Missing cameras, stale frames, missing faces, or detector/download errors keep access locked. F12 restores `sandbox_files/` from `sandbox_backup/`.
+No camera, an unavailable face detector, a lost feed, or missing facial expression keeps access locked.
 
-## Optional `.env` or environment configuration
+## Optional LLM Setup
 
-The app uses the deterministic offline Folder Service by default and does not require credentials. To use an OpenAI-compatible provider, create a `.env` file in the repository root or set variables in the PowerShell process:
+The game works without credentials and uses its deterministic offline Folder Service by default.
+
+To use an OpenAI-compatible provider, create a `.env` file in the repository root:
 
 ```dotenv
 LLM_PROVIDER=groq
 LLM_API_KEY=your-api-key
-# Optional:
+
+# Optional overrides
 LLM_MODEL=your-provider-model
-# Optional camera selection:
 CAMERA_INDEX=0
 ```
 
-Supported `LLM_PROVIDER` values are `groq`, `gemini`, and `openai`. `LLM_MODEL` overrides the provider default. API keys come only from the environment or `.env`; they are not displayed or logged. Network errors and timeouts fall back to offline replies.
+Supported providers:
 
-PowerShell environment example:
+- `groq`
+- `gemini`
+- `openai`
+
+The provider API key is read from the environment or `.env` file, never displayed or logged. Network failures and timeouts automatically fall back to the offline responses.
+
+PowerShell environment setup:
 
 ```powershell
 $env:LLM_PROVIDER = "groq"
@@ -80,7 +118,7 @@ $env:LLM_API_KEY = "your-api-key"
 python -m skillissue95.main
 ```
 
-Remove the provider variables to return to offline mode:
+To clear provider settings in the current terminal:
 
 ```powershell
 Remove-Item Env:LLM_PROVIDER -ErrorAction SilentlyContinue
@@ -90,18 +128,21 @@ Remove-Item Env:LLM_MODEL -ErrorAction SilentlyContinue
 
 ## Controls
 
-- **Click a file**: start a conversation.
-- **Enter**: submit the typed message.
-- **F1**: toggle the vibe lock override.
-- **F2**: undo the last file action.
-- **F3**: toggle scanlines.
-- **F12**: restore the fake crash screen and reset the sandbox.
-- **Esc**: close a dialog or quit.
-- **Right-click the desktop**: open the Start/menu; **Properties → Background** changes wallpaper display.
+| Key / Action | Result |
+| --- | --- |
+| Click a file | Start an interrogation |
+| Enter | Submit an excuse |
+| F1 | Toggle the debug vibe-lock override |
+| F2 | Undo the last file action |
+| F3 | Toggle scanlines |
+| F12 | Trigger the fake crash and restore the sandbox |
+| Esc | Close a dialog or quit |
+| Right-click desktop | Open the desktop menu |
+| Properties → Background | Change wallpaper display mode |
 
-The System Event Log and Vibe Meter windows can be dragged by their title bars. Only `.txt` and `.md` files can be opened as text or receive notes; the other sample files contain dummy placeholders.
+The Event Log and Vibe Meter windows can be dragged by their title bars. Only `.txt` and `.md` files can be opened or receive notes; other sample files are dummy placeholders.
 
-## Tests
+## Run Tests
 
 With the virtual environment activated:
 
