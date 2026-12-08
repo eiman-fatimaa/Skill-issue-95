@@ -2,100 +2,83 @@ from __future__ import annotations
 
 import json
 import logging
-import math
-import random
+import re
 import threading
-from typing import Any
+from pathlib import Path
 
-from .bus import BrainThinking, BrainVerdict, EventBus, LogLine
-from .llm import OfflineLLM, OpenAICompatibleLLM
+from .bus import BrainFailure, BrainThinking, BrainTurnResult, EventBus, LogLine
+from .config import LLM_PROVIDER, MAX_CONVERSATION_TURNS, OPEN_TRUST_THRESHOLD
+from .llm import OfflineLLM, OpenAICompatibleLLM, format_reply
 from .memory import FileMemory
-from .personalities import get_personality
-from .sandbox import FileSandbox, SandboxError
+from .sandbox import FileSandbox
 
 logger = logging.getLogger(__name__)
 
-TOOL_NAMES = {"rename_file", "hide_file", "swap_files", "leave_note", "set_mood"}
-TOOL_FIELDS = {
-    "rename_file": {"file": {"type": "string"}, "new_name": {"type": "string"}},
-    "hide_file": {"file": {"type": "string"}},
-    "swap_files": {"a": {"type": "string"}, "b": {"type": "string"}},
-    "leave_note": {"file": {"type": "string"}, "text": {"type": "string"}},
-    "set_mood": {"delta": {"type": "number"}},
-}
+CATEGORIES = ("polite", "begging", "praise", "rude", "plain")
+TRUST_DELTAS = {"polite": 0.15, "begging": 0.25, "praise": 0.25, "rude": -0.10}
+POLITE_TERMS = ("please", "pls", "thanks", "thank you", "thankyou")
+BEGGING_TERMS = (
+    "beg", "begging", "pleading", "desperate", "desperately", "please please",
+    "i need this", "i really need", "need you",
+)
+PRAISE_TERMS = (
+    "amazing", "best", "genius", "beautiful", "brilliant", "wonderful",
+    "incredible", "fantastic", "great", "favorite", "favourite", "perfect",
+    "awesome",
+)
+RUDE_TERMS = (
+    "idiot", "stupid", "dumb", "jerk", "useless", "shut up", "you suck",
+    "damn", "hell", "crap", "fuck", "shit", "bitch", "asshole", "i demand",
+    "you have to", "you must", "open it now", "open this now", "open it already",
+    "just open it", "do it now", "do it",
+)
 
 
-def _tool_schemas(allowed: set[str]) -> list[dict[str, Any]]:
-    return [{
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": "Perform one small, validated action inside the game sandbox.",
-            "parameters": {
-                "type": "object",
-                "properties": TOOL_FIELDS[name],
-                "required": sorted(TOOL_FIELDS[name]),
-                "additionalProperties": False,
-            },
-        },
-    } for name in sorted(allowed)]
+def _contains_term(text: str, term: str) -> bool:
+    return re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text) is not None
 
 
-TOOL_SCHEMAS = _tool_schemas(TOOL_NAMES)
-CLASSIFIER_SCHEMA = [{
-    "type": "function",
-    "function": {
-        "name": "score_excuse",
-        "description": "Score an excuse for game policy. Scores are numbers from 0 to 1.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "sincerity": {"type": "number"}, "specificity": {"type": "number"},
-                "kindness": {"type": "number"}, "humor": {"type": "number"},
-                "contradiction": {"type": "boolean"},
-            },
-            "required": ["sincerity", "specificity", "kindness", "humor", "contradiction"],
-            "additionalProperties": False,
-        },
-    },
-}]
+def classify_message(message: str, history: list[str] | None = None) -> dict[str, float]:
+    normalized = message.casefold()
+    scores = {category: 0.0 for category in CATEGORIES}
+    if any(_contains_term(normalized, term) for term in RUDE_TERMS):
+        scores["rude"] = 1.0
+        return scores
+
+    scores["polite"] = float(any(_contains_term(normalized, term) for term in POLITE_TERMS))
+    scores["begging"] = float(any(_contains_term(normalized, term) for term in BEGGING_TERMS))
+    praise = [term for term in PRAISE_TERMS if _contains_term(normalized, term)]
+    if praise:
+        repeated = any(
+            _contains_term(previous.casefold(), term)
+            for previous in history or []
+            for term in praise
+        )
+        scores["praise"] = 0.5 if repeated else 1.0
+    if not any(scores.values()):
+        scores["plain"] = 1.0
+    return scores
 
 
-def _is_finite_number(value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except (OverflowError, ValueError):
-        return False
+def _trust_delta(scores: dict[str, float]) -> float:
+    if scores["rude"]:
+        return TRUST_DELTAS["rude"] * scores["rude"]
+    return sum(TRUST_DELTAS.get(category, 0.0) * score
+               for category, score in scores.items())
 
 
-def validate_tool_call(call: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
-    if not isinstance(call, dict):
-        return None
-    name, args = call.get("name"), call.get("args")
-    if not isinstance(name, str) or name not in TOOL_NAMES or not isinstance(args, dict):
-        return None
-    required = {
-        "rename_file": {"file", "new_name"}, "hide_file": {"file"},
-        "swap_files": {"a", "b"}, "leave_note": {"file", "text"},
-        "set_mood": {"delta"},
-    }[name]
-    if not required.issubset(args):
-        return None
-    if any(key not in required for key in args):
-        return None
-    if any(not isinstance(args[key], str) for key in required if key != "delta"):
-        return None
-    if name == "set_mood" and not _is_finite_number(args["delta"]):
-        return None
-    return name, args
-
-
-def _bounded_score(value: Any) -> float:
-    if not _is_finite_number(value):
-        return 0.0
-    return max(0.0, min(1.0, float(value)))
+def _mocking_filename(name: str, existing: set[str]) -> str:
+    suffix = Path(name).suffix
+    stem = Path(name).stem
+    attempt = 1
+    while True:
+        marker = "_nice_try" if attempt == 1 else f"_nice_try_{attempt}"
+        marker = marker[:max(1, 60 - len(suffix))]
+        stem_room = max(0, 60 - len(suffix) - len(marker))
+        candidate = f"{stem[:stem_room]}{marker}{suffix}"
+        if candidate not in existing:
+            return candidate
+        attempt += 1
 
 
 class AIBrain:
@@ -103,285 +86,161 @@ class AIBrain:
                  llm: OpenAICompatibleLLM | None = None) -> None:
         self.bus, self.sandbox, self.memory = bus, sandbox, memory
         self.llm = llm
+        self.provider = LLM_PROVIDER if llm else "offline"
+        self.model = llm.model if llm else "offline"
         self.offline = OfflineLLM()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._busy = False
         self._generation = 0
-        self._random = random.Random(95)
 
     @property
     def busy(self) -> bool:
-        return self._busy
+        with self._lock:
+            return self._busy
 
-    def submit(self, name: str, excuse: str, smile_status: str = "NONE",
-               smile_quality: float = 0.0) -> bool:
-        if self._busy:
-            return False
-        self._busy = True
-        generation = self._generation
-        self._thread = threading.Thread(
-            target=self._process, args=(name, excuse, smile_status, smile_quality, generation),
-            name="skillissue-brain", daemon=True,
-        )
-        self._thread.start()
+    @property
+    def request_id(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def submit(self, name: str, message: str, turn_number: int = 1,
+               total_turns: int = MAX_CONVERSATION_TURNS,
+               conversation_history: list[dict[str, str]] | None = None) -> bool:
+        with self._lock:
+            if self._busy:
+                return False
+            self._generation += 1
+            generation = self._generation
+            self._busy = True
+            self._thread = threading.Thread(
+                target=self._process,
+                args=(name, message, generation, turn_number, total_turns,
+                      list(conversation_history or [])),
+                name="skillissue-brain", daemon=True,
+            )
+            thread = self._thread
+        try:
+            thread.start()
+        except Exception:
+            with self._lock:
+                if generation == self._generation:
+                    self._busy = False
+            raise
         return True
 
     def cancel_pending(self) -> None:
         with self._lock:
             self._generation += 1
-
-    def _classify(self, excuse: str, history: list[str]) -> dict[str, float | bool]:
-        if self.llm:
-            try:
-                response = self.llm.chat([
-                    {"role": "system", "content": "Score the excuse honestly. Return only score_excuse."},
-                    {"role": "user", "content": json.dumps({"excuse": excuse, "history": history})},
-                ], CLASSIFIER_SCHEMA)
-                if response.tool_calls:
-                    call = response.tool_calls[0]
-                    if (isinstance(call, dict) and call.get("name") == "score_excuse"
-                            and isinstance(call.get("args"), dict)):
-                        data = call["args"]
-                        if not isinstance(data.get("contradiction"), bool):
-                            return self.offline.classify(excuse, history)
-                        return {key: (bool(data[key]) if key == "contradiction"
-                                      else _bounded_score(data.get(key)))
-                                for key in ("sincerity", "specificity", "kindness", "humor",
-                                            "contradiction")}
-            except RuntimeError:
-                logger.warning("Excuse classifier failed; using offline scoring.")
-        return self.offline.classify(excuse, history)
-
-    def _voice(self, personality_id: str, outcome: str, excuse: str,
-               record, smile_status: str) -> tuple[str, list[dict[str, Any]]]:
-        if self.llm:
-            try:
-                personality = get_personality(personality_id)
-                allowed_tools = set(personality.tool_bias) | {"set_mood"}
-                mood = self.memory.mood.value
-                mood_tone = (
-                    "Your mood is furious; intensify your character voice without threats."
-                    if mood > 0.7 else
-                    "Your mood is calm and amused." if mood < 0.3 else
-                    "Your mood is irritated and increasingly impatient."
-                )
-                context = {
-                    "outcome": outcome,
-                    "excuse": excuse,
-                    "file": record.name,
-                    "trust": round(record.trust, 3),
-                    "grudge": round(record.grudge, 3),
-                    "history": record.history[-5:],
-                    "mood": round(self.memory.mood.value, 3),
-                    "smile_status": smile_status,
-                    "folder": self.sandbox.list(),
-                    "available_actions": sorted(allowed_tools),
-                }
-                response = self.llm.chat([
-                    {"role": "system", "content": (
-                        f"You are a fictional file in a retro operating system. "
-                        f"{personality.persona_prompt} "
-                        f"{mood_tone} "
-                        f"Reply in 25 words or fewer. You may use provided tools."
-                    )},
-                    {"role": "user", "content": json.dumps(context)},
-                ], _tool_schemas(allowed_tools))
-                return response.text, response.tool_calls
-            except RuntimeError:
-                self.bus.publish(LogLine("LLM unreachable -> offline mode", "warning"))
-        return self.offline.reply(personality_id, outcome, self.memory.mood.value), []
-
-    def _process(self, name: str, excuse: str, smile_status: str,
-                 smile_quality: float, generation: int) -> None:
-        self.bus.publish(BrainThinking(name))
-        record = next((r for r in self.memory.records.values() if r.name == name), None)
-        if record is None:
-            record = self.memory.get(name)
-        personality = get_personality(record.personality)
-        try:
-            scores = self._classify(excuse, record.history)
-            with self._lock:
-                if generation != self._generation:
-                    return
-                record.attempts += 1
-                repeated = bool(scores["contradiction"]) or any(
-                    previous.casefold() == excuse.strip().casefold() for previous in record.history
-                )
-                penalty = 0.12 if repeated else 0.0
-                penalty += min(0.08, max(0, record.attempts - 2) * 0.02)
-                if smile_status == "FAKE":
-                    penalty += 0.08
-                elif smile_status == "GENUINE":
-                    penalty -= 0.12
-                delta = sum(
-                    personality.trust_weights.get(key, 0.0) *
-                    (1.0 if value is True else 0.0 if value is False else float(value))
-                    for key, value in scores.items()
-                ) * 0.18 - penalty
-                record.trust = max(0.0, min(1.0, record.trust + delta))
-                record.grudge = max(0.0, min(1.0, record.grudge + penalty))
-                record.history.append(excuse.strip()[:300])
-                record.history[:] = record.history[-5:]
-                self.memory.mood.last_smile_quality = max(0.0, min(1.0, smile_quality))
-                self.memory.mood.lie_count += int(repeated or smile_status == "FAKE")
-                self.memory.mood.adjust(0.035 if repeated else -0.005)
-                unlock = record.trust >= personality.unlock_threshold
-                if personality.id == "sarcastic":
-                    unlock = unlock and float(scores.get("humor", 0.0)) >= 0.6
-                if personality.id == "savvy" and scores.get("contradiction"):
-                    unlock = False
-                if personality.id == "jolly":
-                    unlock = unlock and smile_status == "GENUINE" and float(scores["kindness"]) >= 0.4
-                if personality.id == "weepy":
-                    unlock = unlock and (
-                        float(scores["kindness"]) >= 0.5 or float(scores["sincerity"]) >= 0.65
-                    )
-                outcome = "unlock" if unlock else ("fake" if smile_status == "FAKE" else "refuse")
-            reply, calls = self._voice(record.personality, outcome, excuse, record, smile_status)
-            if not isinstance(reply, str) or not reply.strip():
-                reply = self.offline.reply(record.personality, outcome, self.memory.mood.value)
-
-            calls = calls[:3]
-            invalid_calls = [call for call in calls if validate_tool_call(call) is None]
-            if invalid_calls:
-                self.bus.publish(LogLine("Invalid action received; requesting one correction.", "warning"))
-                repaired = self._repair_tool_calls(
-                    record.personality, excuse, invalid_calls,
-                )
-                calls = [call for call in calls if validate_tool_call(call) is not None]
-                calls = (calls + repaired)[:3]
-            if not calls and not unlock:
-                calls = self._offline_sabotage(record, name)
-            if generation != self._generation:
-                return
-            action_labels: list[str] = []
-            if unlock:
-                allowed_calls = []
-            else:
-                allowed_calls = calls[:3]
-            for raw_call in allowed_calls:
-                with self._lock:
-                    if generation != self._generation:
-                        return
-                    validated = validate_tool_call(raw_call)
-                    if validated is None:
-                        self.bus.publish(LogLine("Rejected invalid tool call", "warning"))
-                        continue
-                    tool, args = validated
-                    if tool != "set_mood" and tool not in personality.tool_bias:
-                        self.bus.publish(LogLine("Rejected action outside this file's personality.", "warning"))
-                        continue
-                    try:
-                        label = self._execute(tool, args, name)
-                        if label:
-                            action_labels.append(label)
-                    except SandboxError as error:
-                        self.bus.publish(LogLine(f"Action rejected: {error}", "warning"))
-
-            with self._lock:
-                if generation != self._generation:
-                    return
-                reply = " ".join(reply.split()[:25])
-                self.bus.publish(BrainVerdict(name, unlock, reply[:240], tuple(action_labels)))
-                self.bus.publish(LogLine(
-                    f"{personality.display_name}: trust {record.trust:.2f} | {outcome}",
-                    "verdict",
-                ))
-        except Exception:
-            logger.exception("Unexpected brain turn failure.")
-            if generation != self._generation:
-                return
-            self.bus.publish(LogLine("Folder Service encountered an error; try again.", "error"))
-            self.bus.publish(BrainVerdict(name, False, "Something went wrong. Please try again."))
-        finally:
             self._busy = False
 
-    def _repair_tool_calls(self, personality_id: str, excuse: str,
-                           invalid_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if not self.llm:
-            return []
+    def _voice(
+        self, name: str, message: str, categories: dict[str, float], trust: float,
+        outcome: str, turn_number: int, conversation_history: list[dict[str, str]],
+    ) -> tuple[str, str, str]:
+        if self.llm:
+            context = {
+                "file": name,
+                "user_message": message,
+                "categories": categories,
+                "trust": round(trust, 3),
+                "outcome": outcome,
+                "turn": f"{turn_number}/{MAX_CONVERSATION_TURNS}",
+                "recent_conversation": conversation_history[-12:],
+            }
+            prompt = (
+                "You are one smug, sarcastic folder bouncer who enjoys guarding access. "
+                "Roast the user's attempt, never the person. Do not use slurs, heavy profanity, "
+                "or mock appearance, gender, religion, or nationality. Write 1-2 short sentences, "
+                "no more than 25 words. The outcome is already decided by code: do not change it, "
+                "promise a different outcome, or call tools. On rude or plain attempts, bait and "
+                "taunt the weak case. As trust rises, use grudging teasing. On open, surrender smugly. "
+                "On bored, refuse and mention the file's new mocking name. Return only the reply."
+            )
+            try:
+                reply = self.llm.chat([
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": json.dumps(context)},
+                ])
+                reply = format_reply(reply)
+                if reply:
+                    return reply, self.provider, self.model
+            except RuntimeError:
+                self.bus.publish(LogLine(
+                    "LLM reply unavailable; using the offline folder voice.", "warning",
+                ))
+        return self.offline.reply(categories, trust, outcome), "offline", "offline"
+
+    def _process(
+        self, name: str, message: str, generation: int, turn_number: int,
+        total_turns: int, conversation_history: list[dict[str, str]],
+    ) -> None:
         try:
-            allowed = set(get_personality(personality_id).tool_bias) | {"set_mood"}
-            response = self.llm.chat([
-                {"role": "system", "content": (
-                    "Your previous file actions were invalid. Return corrected actions only, "
-                    "using the allowed tools and exact schemas. Do not invent file paths."
-                )},
-                {"role": "user", "content": json.dumps({
-                    "excuse": excuse[:300],
-                    "rejected_calls": invalid_calls[:3],
-                    "allowed_actions": sorted(allowed),
-                    "folder": self.sandbox.list(),
-                })},
-            ], _tool_schemas(allowed))
-            valid = [call for call in response.tool_calls if validate_tool_call(call)]
-            return valid[:3]
-        except RuntimeError:
-            self.bus.publish(LogLine("Action correction unavailable; invalid actions were dropped.",
-                                     "warning"))
-            return []
+            self.bus.publish(BrainThinking(name, generation))
+            record = next((item for item in self.memory.records.values()
+                           if item.name == name), None)
+            if record is None:
+                record = self.memory.get(name)
+            categories = classify_message(message, record.history)
+            trust_before = record.trust
+            trust_delta = _trust_delta(categories)
+            trust = max(0.0, min(1.0, trust_before + trust_delta))
+            actual_trust_change = trust - trust_before
+            if categories["begging"] > 0 or trust >= OPEN_TRUST_THRESHOLD:
+                outcome = "open"
+            elif turn_number >= total_turns:
+                outcome = "bored"
+            elif categories["rude"] or categories["plain"]:
+                outcome = "refuse"
+            else:
+                outcome = "progress"
+            final = outcome in {"open", "bored"}
+            reply, provider, model = self._voice(
+                record.name, message, categories, trust, outcome,
+                turn_number, conversation_history,
+            )
+            if not reply:
+                reply = self.offline.reply(categories, trust, outcome)
+                provider, model = "offline", "offline"
 
-    def _offline_sabotage(self, record, target: str) -> list[dict[str, Any]]:
-        candidates = [tool for tool, weight in get_personality(record.personality).tool_bias.items()
-                      if weight > 0]
-        if not candidates or self._random.random() > 0.65:
-            return []
-        tool = self._random.choices(
-            candidates,
-            weights=[get_personality(record.personality).tool_bias[item] for item in candidates],
-            k=1,
-        )[0]
-        if tool == "rename_file":
-            from pathlib import Path
-            stem, suffix = Path(target).stem, Path(target).suffix
-            stem = stem[:max(1, 60 - len(suffix) - len("_NOT_YOURS"))]
-            new_name = f"{stem}_NOT_YOURS{suffix}"
-            suffix_number = 2
-            while new_name in self.sandbox.list():
-                new_name = f"{stem}_NOT_YOURS_{suffix_number}{suffix}"
-                suffix_number += 1
-            return [{"name": tool, "args": {"file": target, "new_name": new_name}}]
-        if tool == "hide_file":
-            return [{"name": tool, "args": {"file": target}}]
-        if tool == "leave_note" and target.lower().endswith((".txt", ".md")):
-            return [{"name": tool, "args": {
-                "file": target, "text": "A note from your file: please try a more convincing excuse."
-            }}]
-        files = [file for file in self.sandbox.list() if file != target]
-        if tool == "swap_files" and files:
-            return [{"name": tool, "args": {"a": target, "b": self._random.choice(files)}}]
-        return []
-
-    def _execute(self, tool: str, args: dict[str, Any], target: str) -> str:
-        if tool == "rename_file":
-            if args["file"] != target:
-                raise SandboxError("Actions may only affect the current file.")
-            action = self.sandbox.rename(target, args["new_name"])
-            for record in self.memory.records.values():
-                if record.name == target:
+            action_labels: list[str] = []
+            with self._lock:
+                if generation != self._generation:
+                    return
+                if outcome == "bored":
+                    new_name = _mocking_filename(record.name, set(self.sandbox.list()))
+                    action = self.sandbox.rename(record.name, new_name)
                     record.name = action.args["dst"]
-            label = f"rename {target} -> {action.args['dst']}"
-        elif tool == "hide_file":
-            if args["file"] != target:
-                raise SandboxError("Actions may only affect the current file.")
-            self.sandbox.hide(target)
-            record = next((item for item in self.memory.records.values() if item.name == target), None)
-            if record:
-                record.hidden = True
-            label = f"hide {target}"
-        elif tool == "swap_files":
-            if target not in {args["a"], args["b"]}:
-                raise SandboxError("A swap must involve the current file.")
-            self.sandbox.swap(args["a"], args["b"])
-            label = f"swap {args['a']} <-> {args['b']}"
-        elif tool == "leave_note":
-            if args["file"] != target:
-                raise SandboxError("Actions may only affect the current file.")
-            self.sandbox.rewrite_note(target, args["text"])
-            label = f"leave note in {target}"
-        else:
-            self.memory.mood.adjust(max(-0.3, min(0.3, float(args["delta"]))))
-            label = "mood changed"
-        self.bus.publish(LogLine(f"Validated action: {label}", "action"))
-        return label
+                    action_labels.append(f"rename {name} -> {record.name}")
+                record.trust = trust
+                record.attempts += 1
+                record.history.append(message.strip()[:300])
+                record.history[:] = record.history[-MAX_CONVERSATION_TURNS:]
+                self.memory.mood.adjust(0.035 if categories["rude"] else -0.005)
+                self._busy = False
+                self.bus.publish(BrainTurnResult(
+                    file=name, request_id=generation, turn_number=turn_number,
+                    total_turns=total_turns, final=final, unlock=outcome == "open",
+                    reply=reply, scores=categories, trust_change=actual_trust_change,
+                    trust=trust, provider=provider, model=model,
+                    actions=tuple(action_labels),
+                ))
+                self.bus.publish(LogLine(
+                    f"Folder: trust {trust:.2f} | {outcome}", "verdict",
+                ))
+        except Exception as error:
+            logger.exception("Unexpected brain turn failure.")
+            with self._lock:
+                if generation == self._generation:
+                    self.bus.publish(BrainFailure(
+                        name, f"{type(error).__name__}: {error}", generation,
+                    ))
+        finally:
+            with self._lock:
+                if generation == self._generation:
+                    self._busy = False
+
+    def offline_timeout_reply(self, name: str) -> str:
+        return format_reply(
+            f"Still waiting, {name}? Even the loading bar is losing patience."
+        )

@@ -4,7 +4,6 @@ import math
 from dataclasses import dataclass
 
 from .config import DIFFICULTY, DIFFICULTY_DEFAULT
-from .personalities import get_personality
 
 
 @dataclass
@@ -19,9 +18,6 @@ class IconBody:
     mass: float = 1.0
     fear: float = 1.0
     stamina: float = 1.0
-    personality: str = "sarcastic"
-    home_x: float | None = None
-    home_y: float | None = None
 
 
 class World:
@@ -42,24 +38,17 @@ class World:
 
     def replace(
         self, files: list[tuple[str, str]], positions: dict[str, tuple[float, float]] | None = None,
-        personalities: dict[str, str] | None = None,
     ) -> None:
         existing = {body.key: body for body in self.bodies}
         positions = positions or {}
-        personalities = personalities or {}
         self.bodies = []
         for index, (key, name) in enumerate(files):
             if key in existing:
                 body = existing[key]
                 body.name = name
-                body.personality = personalities.get(key, body.personality)
-                if body.home_x is None or body.home_y is None:
-                    body.home_x, body.home_y = body.x, body.y
             else:
                 x, y = positions.get(key, (96 + (index % 5) * 124, 145 + (index // 5) * 120))
-                body = IconBody(key, name, x, y,
-                                personality=personalities.get(key, "sarcastic"),
-                                home_x=x, home_y=y)
+                body = IconBody(key, name, x, y)
             self.bodies.append(body)
 
     def body_at(self, x: float, y: float, radius: float | None = None) -> IconBody | None:
@@ -104,23 +93,9 @@ class World:
             grid.setdefault((int(body.x // cell_size), int(body.y // cell_size)), []).append(body)
 
         for body in self.bodies:
-            personality = get_personality(body.personality)
             flee_radius = p["flee_radius"]
-            personality_multiplier = p["personality_force"].get(personality.id, 1.0)
-            personality_multiplier *= {
-                "showoff": 1.7, "hoarder": 0.9, "napper": 0.35,
-                "copycat": 1.2, "drama_queen": 1.5, "know_it_all": 1.35,
-            }.get(personality.id, 1.0)
-            flee_force = p["repulsion_strength"] * personality_multiplier
-            if personality.id == "napper":
-                flee_radius = 135.0
-            flee_force *= chase_pace
-            dash = (0.55 + 1.15 * abs(math.sin(self._elapsed * 6.0 + body.x * 0.01))
-                    if personality.id == "drama_queen" else 1.0)
-            if personality.id == "drama_queen":
-                flee_force *= dash
-            prediction = (0.32 if personality.id == "know_it_all"
-                          else p["prediction_seconds"])
+            flee_force = p["repulsion_strength"] * chase_pace
+            prediction = p["prediction_seconds"]
             target_x = cursor[0] + self._cursor_velocity[0] * prediction
             target_y = cursor[1] + self._cursor_velocity[1] * prediction
             dx, dy = body.x - target_x, body.y - target_y
@@ -133,21 +108,9 @@ class World:
                     body.stamina = min(1.0, body.stamina + dt * p["still_stamina_recovery"])
                 body.vx += dx / distance * strength * dt
                 body.vy += dy / distance * strength * dt
-                if personality.id == "know_it_all":
-                    cursor_speed = math.hypot(*self._cursor_velocity)
-                    if cursor_speed > 30:
-                        side_x = -self._cursor_velocity[1] / cursor_speed
-                        side_y = self._cursor_velocity[0] / cursor_speed
-                        body.vx += side_x * strength * 0.7 * dt
-                        body.vy += side_y * strength * 0.7 * dt
-                body.stamina = max(0.0, body.stamina - dt * p["stamina_drain"]
-                                   * p["personality_drain"].get(personality.id, 1.0))
+                body.stamina = max(0.0, body.stamina - dt * p["stamina_drain"])
             else:
-                body.stamina = min(1.0, body.stamina + dt * p["stamina_recovery"]
-                                   * p["personality_recovery"].get(personality.id, 1.0))
-                seek_strength = p["personality_seek"].get(personality.id, 0.0)
-                if seek_strength and distance > flee_radius * 1.4:
-                    body.vx += (target_x - body.x) / distance * seek_strength * dt
+                body.stamina = min(1.0, body.stamina + dt * p["stamina_recovery"])
 
             edge = p["edge_avoidance_distance"]
             left = p["icon_edge_x_extent"]
@@ -161,25 +124,6 @@ class World:
                 body.vy += p["edge_avoidance_force"] * (edge - (body.y - top)) / edge * dt
             if bottom - body.y < edge:
                 body.vy -= p["edge_avoidance_force"] * (edge - (bottom - body.y)) / edge * dt
-
-            if personality.id == "hoarder":
-                home_x = body.x if body.home_x is None else body.home_x
-                home_y = body.y if body.home_y is None else body.home_y
-                body.vx += (home_x - body.x) * 0.08 * dt
-                body.vy += (home_y - body.y) * 0.08 * dt
-                if distance < flee_radius and len(self.bodies) > 1:
-                    neighbor = min((item for item in self.bodies if item is not body),
-                                   key=lambda item: (item.x - body.x) ** 2
-                                   + (item.y - body.y) ** 2)
-                    toward_x, toward_y = neighbor.x - body.x, neighbor.y - body.y
-                    neighbor_distance = max(1.0, math.hypot(toward_x, toward_y))
-                    body.vx += toward_x / neighbor_distance * 180.0 * dt
-                    body.vy += toward_y / neighbor_distance * 180.0 * dt
-            elif personality.id == "copycat" and len(self.bodies) > 1:
-                other = min((item for item in self.bodies if item is not body),
-                            key=lambda item: (item.x - body.x) ** 2 + (item.y - body.y) ** 2)
-                body.vx += (other.vx - body.vx) * 1.4 * dt
-                body.vy += (other.vy - body.vy) * 1.4 * dt
 
             cell_x, cell_y = int(body.x // cell_size), int(body.y // cell_size)
             for gx in range(cell_x - 1, cell_x + 2):
@@ -212,13 +156,7 @@ class World:
             body.vx *= p["damping"]
             body.vy *= p["damping"]
             speed = math.hypot(body.vx, body.vy)
-            personality_speed = {
-                "showoff": 1250.0, "hoarder": 760.0, "napper": 230.0,
-                "copycat": 850.0, "drama_queen": 1100.0, "know_it_all": 1000.0,
-            }.get(personality.id, p["max_speed"])
-            if personality.id == "drama_queen":
-                personality_speed *= dash
-            max_speed = min(p["max_speed"], personality_speed) * chase_pace
+            max_speed = p["max_speed"] * chase_pace
             if speed > max_speed:
                 body.vx *= max_speed / speed
                 body.vy *= max_speed / speed

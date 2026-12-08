@@ -2,6 +2,9 @@ from types import SimpleNamespace
 import threading
 
 from skillissue95.bus import EventBus
+from skillissue95.config import (
+    MAX_CHECK_SECONDS, MIN_CHECK_SECONDS, RETRY_CHECK_SECONDS, SMILE_HOLD_SECONDS,
+)
 from skillissue95.vision import GenuineVibeGate, VisionWorker
 
 
@@ -35,6 +38,14 @@ def test_fake_camera_without_frames_fails_closed():
     assert not gate.fail(now=1.0)
 
 
+def test_vibe_check_timing_is_shared_by_the_camera_gate():
+    assert MIN_CHECK_SECONDS == 1.0
+    assert SMILE_HOLD_SECONDS == 0.5
+    assert MAX_CHECK_SECONDS == 3.0
+    assert RETRY_CHECK_SECONDS == 2.0
+    assert GenuineVibeGate().sustain == SMILE_HOLD_SECONDS
+
+
 def test_no_face_fails_closed():
     worker = VisionWorker(EventBus())
     assert not worker.evaluate_frame(lambda _: SimpleNamespace(face_blendshapes=[]),
@@ -44,7 +55,7 @@ def test_no_face_fails_closed():
 def test_mouth_high_eyes_low_stays_locked():
     gate = GenuineVibeGate()
     for tick in range(12):
-        assert not gate.update(0.9, 0.1, face=True, frame_time=tick / 10,
+        assert not gate.update(0.9, 0.05, face=True, frame_time=tick / 10,
                                now=tick / 10)
 
 
@@ -60,19 +71,30 @@ def test_mouth_uses_weaker_side_and_eye_signal_is_four_way_mean():
     assert not worker.evaluate_frame(lambda _: result, object(), 1.0, 1.0)
 
 
-def test_good_condition_for_half_second_stays_locked():
+def test_good_condition_for_less_than_half_second_stays_locked_then_unlocks():
     gate = GenuineVibeGate()
-    for tick in range(6):
+    for tick in range(5):
         assert not gate.update(0.9, 0.8, face=True, frame_time=tick / 10,
                                now=tick / 10)
+    assert gate.update(0.9, 0.8, face=True, frame_time=0.5, now=0.5)
 
 
-def test_good_condition_for_one_second_unlocks():
+def test_good_condition_for_half_second_unlocks():
     gate = GenuineVibeGate()
-    for tick in range(11):
+    for tick in range(6):
         unlocked = gate.update(0.9, 0.8, face=True, frame_time=tick / 10,
                                now=tick / 10)
     assert unlocked
+
+
+def test_grant_stays_unlocked_when_smile_drops():
+    gate = GenuineVibeGate()
+    for tick in range(6):
+        unlocked = gate.update(0.9, 0.8, face=True, frame_time=tick / 10,
+                               now=tick / 10)
+    assert unlocked
+    assert gate.update(0.0, 0.0, face=True, frame_time=0.6, now=0.6)
+    assert gate.granted
 
 
 def test_disconnect_mid_unlock_denies_immediately():
@@ -99,7 +121,7 @@ def test_stale_frame_fails_closed():
     assert not gate.update(0.9, 0.8, face=True, frame_time=0.0, now=0.51)
 
 
-def test_five_seconds_of_failed_fake_feed_can_recover_and_unlock_within_1_2s():
+def test_five_seconds_of_failed_fake_feed_can_recover_after_half_second_hold():
     worker = VisionWorker(EventBus())
     worker.camera_state = "CONNECTED"
     feed = FakeCamera([object() for _ in range(150 + 40)])
@@ -123,18 +145,68 @@ def test_five_seconds_of_failed_fake_feed_can_recover_and_unlock_within_1_2s():
             unlocked_at = timestamp
             break
     assert unlocked_at is not None
-    assert unlocked_at - first_good <= 1.2
+    assert unlocked_at - first_good >= SMILE_HOLD_SECONDS
     assert worker.access_granted_at(unlocked_at)
 
 
-def test_any_bad_frame_resets_the_continuous_hold_timer():
+def test_brief_bad_frame_preserves_the_continuous_hold_timer():
     gate = GenuineVibeGate()
     for tick in range(10):
         gate.update(0.9, 0.8, face=True, frame_time=tick / 30, now=tick / 30)
     assert gate.good_since is not None
     gate.update(0.9, 0.1, face=True, frame_time=10 / 30, now=10 / 30)
+    assert gate.good_since == 0.0
+    assert not gate.granted
+
+
+def test_bad_samples_persisting_beyond_grace_reset_the_hold_timer():
+    gate = GenuineVibeGate()
+    gate.update(0.9, 0.8, face=True, frame_time=0.0, now=0.0)
+    for tick in range(1, 12):
+        gate.update(0.0, 0.0, face=True, frame_time=tick / 30, now=tick / 30)
     assert gate.good_since is None
     assert not gate.granted
+
+
+def test_recovery_after_grace_starts_a_new_hold():
+    gate = GenuineVibeGate()
+    gate.update(0.5, 0.16, face=True, frame_time=0.0, now=0.0)
+    gate.update(0.0, 0.0, face=True, frame_time=0.1, now=0.1)
+    gate.update(0.5, 0.16, face=True, frame_time=0.3, now=0.3)
+    assert gate.good_since == 0.3
+
+
+def test_smile_with_brief_single_frame_dips_unlocks_within_one_second():
+    gate = GenuineVibeGate()
+    unlocked_at = None
+    for tick in range(11):
+        timestamp = tick / 10
+        dip = tick in (2, 5)
+        mouth, eyes = (0.0, 0.0) if dip else (0.5, 0.16)
+        if gate.update(mouth, eyes, face=True, frame_time=timestamp, now=timestamp):
+            unlocked_at = timestamp
+            break
+    assert unlocked_at is not None
+    assert unlocked_at <= 1.0
+
+
+def test_neutral_face_never_unlocks():
+    gate = GenuineVibeGate()
+    for tick in range(31):
+        timestamp = tick / 10
+        assert not gate.update(0.2, 0.05, face=True, frame_time=timestamp, now=timestamp)
+    assert gate.good_since is None
+
+
+def test_no_face_resets_qualification_immediately():
+    gate = GenuineVibeGate()
+    for tick in range(6):
+        timestamp = tick / 10
+        unlocked = gate.update(0.9, 0.8, face=True, frame_time=timestamp, now=timestamp)
+    assert unlocked
+    assert not gate.update(0.9, 0.8, face=False, frame_time=0.6, now=0.6)
+    assert not gate.granted
+    assert gate.good_since is None
 
 
 def test_worker_stays_alive_after_detector_initialization_exception():

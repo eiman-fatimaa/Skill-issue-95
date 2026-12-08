@@ -41,5 +41,7 @@ def draw_window(surface: pygame.Surface, rect: pygame.Rect, title: str,
     for offset in (0, 1):
         pygame.draw.rect(surface, FACE, (rect.right - 25 + offset, rect.y + 6 + offset, 14, 14))
     draw_bevel(surface, pygame.Rect(rect.right - 25, rect.y + 6, 14, 14))
-    pygame.draw.line(surface, BLACK, (rect.right - 22, rect.y + 17),
-                     (rect.right - 15, rect.y + 17), 2)
+    pygame.draw.line(surface, BLACK, (rect.right - 22, rect.y + 10),
+                     (rect.right - 14, rect.y + 18), 2)
+    pygame.draw.line(surface, BLACK, (rect.right - 14, rect.y + 10),
+                     (rect.right - 22, rect.y + 18), 2)

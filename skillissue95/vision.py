@@ -8,25 +8,29 @@ from pathlib import Path
 from typing import Any
 
 from .bus import CameraStatus, EventBus, LogLine, SmileUpdate
-from .config import CAMERA_INDEX
+from .config import CAMERA_INDEX, SMILE_HOLD_SECONDS
 
-T_MOUTH = 0.55
-T_EYES = 0.30
+T_MOUTH = 0.35
+T_EYES = 0.10
+_EMA_ALPHA = 0.4
+_BAD_SAMPLE_GRACE_SECONDS = 0.15
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
 MODEL_PATH = Path(os.getenv("LOCALAPPDATA", Path.home())) / "SkillIssue95" / "face_landmarker.task"
 
 
 class GenuineVibeGate:
-    """Continuous, frame-by-frame gate. Every bad sample resets qualification."""
+    """Require a sustained smile, smoothing scores and tolerating brief dips."""
     def __init__(self, mouth: float = T_MOUTH, eyes: float = T_EYES,
-                 sustain: float = 0.8, **_legacy_options) -> None:
+                 sustain: float = SMILE_HOLD_SECONDS, **_legacy_options) -> None:
         self.mouth_threshold, self.eyes_threshold = mouth, eyes
         self.sustain = sustain
         self.good_since: float | None = None
+        self.bad_since: float | None = None
         self.last_frame_time = 0.0
         self.face_present = False
         self.mouth_score = 0.0
         self.eyes_score = 0.0
+        self._scores_initialized = False
         self.granted = False
 
     @property
@@ -39,6 +43,8 @@ class GenuineVibeGate:
         self.face_present = False
         self.mouth_score = 0.0
         self.eyes_score = 0.0
+        self.bad_since = None
+        self._scores_initialized = False
         return False
 
     def update(self, mouth: float, eyes: float, *, face: bool, frame_time: float,
@@ -50,18 +56,38 @@ class GenuineVibeGate:
         self.last_frame_time = frame_time
         fresh = 0 <= now - frame_time <= 0.5
         self.face_present = bool(face and fresh)
-        self.mouth_score = float(mouth) if self.face_present else 0.0
-        self.eyes_score = float(eyes) if self.face_present else 0.0
+        if not self.face_present:
+            self.fail(now)
+            return False
+
+        if self.granted:
+            return True
+
+        mouth, eyes = float(mouth), float(eyes)
+        if self._scores_initialized:
+            self.mouth_score += _EMA_ALPHA * (mouth - self.mouth_score)
+            self.eyes_score += _EMA_ALPHA * (eyes - self.eyes_score)
+        else:
+            self.mouth_score, self.eyes_score = mouth, eyes
+            self._scores_initialized = True
         good = (self.face_present and self.mouth_score >= self.mouth_threshold
                 and self.eyes_score >= self.eyes_threshold)
-        if not good:
-            self.granted = False
+        if good:
+            if (self.bad_since is not None
+                    and now - self.bad_since > _BAD_SAMPLE_GRACE_SECONDS):
+                self.good_since = None
+            self.bad_since = None
+            if self.good_since is None:
+                self.good_since = now
+            self.granted = now - self.good_since >= self.sustain
+            return self.granted
+
+        self.granted = False
+        if self.bad_since is None:
+            self.bad_since = now
+        elif now - self.bad_since > _BAD_SAMPLE_GRACE_SECONDS:
             self.good_since = None
-            return False
-        if self.good_since is None:
-            self.good_since = now
-        self.granted = now - self.good_since >= self.sustain
-        return self.granted
+        return False
 
 
 class VisionWorker:

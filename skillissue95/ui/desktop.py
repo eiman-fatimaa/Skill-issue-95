@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-import random
 import time
 import pygame
 
+from ..config import (
+    MAX_CHECK_SECONDS, MIN_CHECK_SECONDS, RETRY_CHECK_SECONDS, SMILE_HOLD_SECONDS,
+)
 from ..physics import World
-from ..personalities import get_personality
 from ..sandbox import FileSandbox
 from .theme import (
     BLACK, DARK, FACE, MAROON, NAVY, OLIVE, TEAL, WHITE,
@@ -31,6 +32,7 @@ class Desktop:
         self.check_started = time.monotonic()
         self.failure_started: float | None = None
         self.failure_text: str | None = None
+        self.acceptance_details = ""
         self.lock_dither = pygame.Surface((width, height), pygame.SRCALPHA)
         for y in range(0, height - 38, 8):
             for x in range(0, width, 8):
@@ -46,25 +48,30 @@ class Desktop:
         self.failure_text = None
 
     def update_vibe_dialog(self, now: float, unlocked: bool) -> None:
-        if unlocked:
+        if self.vibe_dialog_state == "unlocked":
+            if not unlocked:
+                self.start_checking(now)
+            return
+        elapsed = now - self.check_started
+        if (self.vibe_dialog_state == "checking" and unlocked
+                and elapsed >= MIN_CHECK_SECONDS):
             self.vibe_dialog_state = "unlocked"
             self.failure_started = None
             self.failure_text = None
             return
-        if self.vibe_dialog_state == "unlocked":
-            self.start_checking(now)
-        elif self.vibe_dialog_state == "checking":
-            if now - self.check_started >= 1.2:
-                self.vibe_dialog_state = "failed"
-                self.failure_started = now
-                self.failure_text = random.choice((
-                    "Vibe check failed.", "Your vibes were reviewed and found lacking.",
-                    "Vibes insufficient. Please try having some.",
-                    "This incident has been logged. Nobody will read it.",
-                ))
-        elif (self.vibe_dialog_state == "failed" and self.failure_started is not None
-              and now - self.failure_started >= 3.0):
-            self.start_checking(now)
+        if (self.vibe_dialog_state == "checking"
+                and elapsed >= MAX_CHECK_SECONDS):
+            self.vibe_dialog_state = "failed"
+            self.failure_started = now
+            self.failure_text = "Vibe check failed."
+        elif self.vibe_dialog_state == "failed":
+            if unlocked:
+                self.vibe_dialog_state = "unlocked"
+                self.failure_started = None
+                self.failure_text = None
+            elif (self.failure_started is not None
+                  and now - self.failure_started >= RETRY_CHECK_SECONDS):
+                self.start_checking(now)
 
     def handle_vibe_dialog_event(self, event: pygame.event.Event,
                                  now: float | None = None) -> bool:
@@ -188,6 +195,31 @@ class Desktop:
     def handle_window_event(self, event: pygame.event.Event) -> bool:
         return self.vibe_window.handle_event(event)
 
+    def dialog_rect(self, state: str) -> pygame.Rect:
+        dialog_height = (
+            470 if state in {"interrogate", "thinking"}
+            else 420 if state == "open"
+            else 240 if state == "error"
+            else 220
+        )
+        return pygame.Rect(
+            (self.width - 490) // 2, (self.height - dialog_height) // 2, 490, dialog_height,
+        )
+
+    def dialog_close_rect(self, state: str) -> pygame.Rect:
+        rect = self.dialog_rect(state)
+        return pygame.Rect(rect.right - 25, rect.y + 6, 14, 14)
+
+    def handle_dialog_close_event(self, event: pygame.event.Event, state: str) -> bool:
+        if (state not in {"interrogate", "thinking", "error", "accepted", "open"}
+                or event.type != pygame.MOUSEBUTTONDOWN or event.button != 1):
+            return False
+        rect = self.dialog_rect(state)
+        ok_rect = pygame.Rect(rect.right - 108, rect.bottom - 42, 84, 26)
+        return self.dialog_close_rect(state).collidepoint(event.pos) or (
+            state in {"error", "accepted"} and ok_rect.collidepoint(event.pos)
+        )
+
     def lock_continue_rect(self) -> pygame.Rect:
         rect = pygame.Rect((self.width - 370) // 2, (self.height - 170) // 2, 370, 170)
         return pygame.Rect(rect.centerx - 60, rect.y + 119, 120, 30)
@@ -268,6 +300,11 @@ class Desktop:
         vision, state: str, selected: str | None, smile_status: str, smile_score: float,
         excuse_input: TextInput, reply: str, camera_message: str, now: int,
         locked: bool, camera_state: str = "MISSING", debug_enabled: bool = False,
+        error_message: str = "",
+        chat_messages: list[tuple[str, str]] | None = None,
+        chat_scroll: int = 0,
+        round_label: str = "",
+        chat_access_granted: bool = True,
     ) -> None:
         surface.fill(TEAL)
         self._blit_wallpaper(surface)
@@ -322,10 +359,19 @@ class Desktop:
         surface.blit(cam, (self.vibe_window.rect.x + 12, self.vibe_window.rect.bottom - 21))
 
         self._draw_taskbar(surface, smile_status, camera_state)
-        if state in {"interrogate", "thinking", "verdict", "open"}:
-            record = next((item for item in memory.records.values() if item.name == selected), None)
-            speaker = get_personality(record.personality).display_name if record else "your file"
+        if state in {"interrogate", "thinking"}:
+            speaker = selected or "your file"
+            self._draw_conversation_dialog(
+                surface, state, selected, excuse_input, now, speaker,
+                chat_messages or [], chat_scroll, round_label, chat_access_granted,
+            )
+        elif state in {"verdict", "open"}:
+            speaker = selected or "your file"
             self._draw_dialog(surface, state, selected, excuse_input, reply, now, speaker)
+        elif state == "accepted":
+            self._draw_acceptance_dialog(surface)
+        elif state == "error":
+            self._draw_error_dialog(surface, error_message)
         if locked and self.vibe_dialog_state != "unlocked":
             self._draw_vibe_dialog(surface, camera_state, camera_message)
         self._draw_context_menu(surface)
@@ -353,9 +399,7 @@ class Desktop:
 
     def _draw_dialog(self, surface, state, selected, excuse_input, reply, now,
                      speaker: str = "your file") -> None:
-        dialog_height = 240 if state == "interrogate" else 220
-        rect = pygame.Rect((self.width - 490) // 2,
-                           (self.height - dialog_height) // 2, 490, dialog_height)
+        rect = self.dialog_rect(state)
         draw_window(surface, rect, {
             "interrogate": f"Message from {speaker}",
             "thinking": f"Message from {speaker}",
@@ -401,6 +445,125 @@ class Desktop:
             surface.blit(font(12).render("ESC to close", False, BLACK),
                          (content.x + 12, content.bottom - 25))
 
+    def _draw_conversation_dialog(
+        self, surface, state, selected, excuse_input, now, speaker: str,
+        messages: list[tuple[str, str]], scroll_offset: int, round_label: str,
+        chat_access_granted: bool,
+    ) -> None:
+        rect = self.dialog_rect(state)
+        draw_window(surface, rect, f"Message from {speaker}")
+        log_rect = pygame.Rect(rect.x + 16, rect.y + 38, rect.width - 32, 326)
+        pygame.draw.rect(surface, WHITE, log_rect)
+        draw_bevel(surface, log_rect, raised=False)
+        text_rect = pygame.Rect(log_rect.x + 8, log_rect.y + 8,
+                                log_rect.width - 25, log_rect.height - 16)
+        text_font = font(13)
+        line_height = 17
+        lines: list[str] = []
+        width = text_rect.width
+        for name, message in messages:
+            remaining = f"{name}: {message}"
+            current = ""
+            for word in remaining.split():
+                candidate = f"{current} {word}".strip()
+                if current and text_font.size(candidate)[0] > width:
+                    lines.append(current)
+                    current = word
+                else:
+                    current = candidate
+            lines.append(current)
+            lines.append("")
+
+        visible_lines = max(1, text_rect.height // line_height)
+        maximum_scroll = max(0, len(lines) - visible_lines)
+        scroll_offset = max(0, min(scroll_offset, maximum_scroll))
+        first_line = max(0, len(lines) - visible_lines - scroll_offset)
+        visible = lines[first_line:first_line + visible_lines]
+        previous_clip = surface.get_clip()
+        surface.set_clip(text_rect)
+        for index, line in enumerate(visible):
+            if line:
+                surface.blit(text_font.render(line, False, BLACK),
+                             (text_rect.x, text_rect.y + index * line_height))
+        surface.set_clip(previous_clip)
+
+        scrollbar = pygame.Rect(log_rect.right - 15, log_rect.y + 4, 11, log_rect.height - 8)
+        pygame.draw.rect(surface, FACE, scrollbar)
+        draw_bevel(surface, scrollbar, raised=False)
+        thumb_height = max(24, int(scrollbar.height * visible_lines / max(1, len(lines))))
+        thumb_range = scrollbar.height - thumb_height
+        thumb_y = scrollbar.y + (
+            int(thumb_range * (1 - scroll_offset / maximum_scroll))
+            if maximum_scroll else thumb_range
+        )
+        thumb = pygame.Rect(scrollbar.x + 2, thumb_y, scrollbar.width - 4, thumb_height)
+        pygame.draw.rect(surface, FACE, thumb)
+        draw_bevel(surface, thumb)
+
+        surface.blit(font(12).render(round_label, False, BLACK),
+                     (rect.x + 18, rect.y + 372))
+        surface.blit(font(13).render("Your answer (300 chars max):", False, BLACK),
+                     (rect.x + 18, rect.y + 392))
+        input_rect = pygame.Rect(rect.x + 18, rect.y + 412, rect.width - 36, 28)
+        excuse_input.draw(surface, input_rect, now)
+        footer = "ENTER: send    ESC / X: end failed attempt"
+        if state == "thinking":
+            footer = "Waiting for file response...    ESC / X: end failed attempt"
+        elif not chat_access_granted:
+            footer = "VIBE CHECK REQUIRED BEFORE SENDING"
+        surface.blit(font(11).render(footer, False, BLACK),
+                     (rect.x + 18, rect.bottom - 18))
+
+    def _draw_error_dialog(self, surface: pygame.Surface, error_message: str) -> None:
+        rect = self.dialog_rect("error")
+        draw_window(surface, rect, "Program Error")
+        pygame.draw.circle(surface, MAROON, (rect.x + 36, rect.y + 76), 14)
+        pygame.draw.line(surface, WHITE, (rect.x + 30, rect.y + 70),
+                         (rect.x + 42, rect.y + 82), 3)
+        pygame.draw.line(surface, WHITE, (rect.x + 42, rect.y + 70),
+                         (rect.x + 30, rect.y + 82), 3)
+        message = "The Folder Service encountered an error:"
+        surface.blit(font(15).render(message, False, BLACK), (rect.x + 62, rect.y + 50))
+        self._draw_wrapped(surface, error_message[:240], rect.x + 62, rect.y + 78,
+                           rect.width - 82, font_size=13)
+        ok_rect = pygame.Rect(rect.right - 108, rect.bottom - 42, 84, 26)
+        pygame.draw.rect(surface, FACE, ok_rect)
+        draw_bevel(surface, ok_rect)
+        label = font(13).render("OK", False, BLACK)
+        surface.blit(label, label.get_rect(center=ok_rect.center))
+        surface.blit(font(11).render("ESC to close", False, BLACK),
+                     (rect.x + 16, rect.bottom - 32))
+
+    def _draw_acceptance_dialog(self, surface: pygame.Surface) -> None:
+        rect = self.dialog_rect("accepted")
+        draw_window(surface, rect, "Access Granted")
+        content = pygame.Rect(rect.x + 16, rect.y + 38, rect.width - 32, rect.height - 54)
+        pygame.draw.rect(surface, WHITE, content)
+        draw_bevel(surface, content, raised=False)
+        pygame.draw.circle(surface, OLIVE, (content.x + 34, content.y + 37), 14)
+        pygame.draw.line(surface, WHITE, (content.x + 27, content.y + 37),
+                         (content.x + 32, content.y + 42), 3)
+        pygame.draw.line(surface, WHITE, (content.x + 32, content.y + 42),
+                         (content.x + 42, content.y + 31), 3)
+        surface.blit(font(16, bold=True).render("Pleading accepted.", False, BLACK),
+                     (content.x + 61, content.y + 22))
+        self._draw_wrapped(
+            surface,
+            "You have successfully pleased a folder. Try not to look so triumphant.",
+            content.x + 61, content.y + 52, content.width - 78, font_size=14,
+        )
+        self._draw_wrapped(
+            surface, self.acceptance_details, content.x + 61, content.y + 116,
+            content.width - 78, font_size=12,
+        )
+        ok_rect = pygame.Rect(rect.right - 108, rect.bottom - 42, 84, 26)
+        pygame.draw.rect(surface, FACE, ok_rect)
+        draw_bevel(surface, ok_rect)
+        label = font(13).render("OK", False, BLACK)
+        surface.blit(label, label.get_rect(center=ok_rect.center))
+        surface.blit(font(11).render("ENTER / ESC to return", False, BLACK),
+                     (rect.x + 16, rect.bottom - 32))
+
     @staticmethod
     def _draw_wrapped(surface, text, x, y, width, font_size: int = 15) -> None:
         current = ""
@@ -425,12 +588,8 @@ class Desktop:
             label_text = "Checking vibes..."
             elapsed = max(0.0, now - self.check_started)
         else:
-            if camera_message.startswith("Vibe detector error:"):
-                label_text = camera_message[:40]
-            else:
-                label_text = ("No camera. No vibes. No access." if camera_state != "CONNECTED"
-                              else self.failure_text or "Vibe check failed.")
-            elapsed = 1.2
+            label_text = self.failure_text or "Vibe check failed."
+            elapsed = MIN_CHECK_SECONDS
         label = font(16).render(label_text, False, BLACK)
         surface.blit(label, label.get_rect(center=(rect.centerx, rect.y + 65)))
         if self.vibe_dialog_state == "failed":
@@ -440,7 +599,7 @@ class Desktop:
         bar = pygame.Rect(rect.x + 28, rect.y + 94, rect.width - 56, 16)
         pygame.draw.rect(surface, WHITE, bar)
         draw_bevel(surface, bar, raised=False)
-        amount = min(1.0, elapsed / 1.2)
+        amount = min(1.0, elapsed / MIN_CHECK_SECONDS)
         pygame.draw.rect(surface, NAVY, (bar.x + 2, bar.y + 2, int((bar.width - 4) * amount), bar.height - 4))
         if self.vibe_dialog_state == "failed":
             button = self._vibe_dialog_ok_rect()
@@ -458,9 +617,6 @@ class Desktop:
         state = f"{self.vibe_dialog_state.upper()} / {getattr(vision, 'current_state', 'LOCKED')}"
         error = getattr(vision, "last_exception_text", "") or "none"
         error_lines = [error[index:index + 72] for index in range(0, min(len(error), 144), 72)] or ["none"]
-        rect = pygame.Rect(8, 8, 520, 194 + max(0, len(error_lines) - 1) * 16)
-        pygame.draw.rect(surface, FACE, rect)
-        draw_bevel(surface, rect)
         lines = [
             f"Camera: {getattr(vision, 'camera_state', 'MISSING')}",
             f"Frame age: {age_text}",
@@ -469,10 +625,17 @@ class Desktop:
             f"Eyes: {getattr(vision, 'quality', 0.0):.3f}",
             f"T_MOUTH: {mouth_threshold:.3f}    T_EYES: {eyes_threshold:.3f}",
             f"Hold timer: {getattr(vision, 'hold_elapsed', 0.0):.2f} s",
+            f"MIN_CHECK_SECONDS: {MIN_CHECK_SECONDS:.2f} s",
+            f"SMILE_HOLD_SECONDS: {SMILE_HOLD_SECONDS:.2f} s",
+            f"MAX_CHECK_SECONDS: {MAX_CHECK_SECONDS:.2f} s",
+            f"Retry delay: {RETRY_CHECK_SECONDS:.2f} s",
             f"State: {state}",
             f"Last detector exception: {error_lines[0]}",
         ]
         lines.extend(error_lines[1:])
+        rect = pygame.Rect(8, 8, 520, max(194, 20 + len(lines) * 17))
+        pygame.draw.rect(surface, FACE, rect)
+        draw_bevel(surface, rect)
         for index, line in enumerate(lines):
             surface.blit(font(12, mono=True).render(line, False, BLACK),
                          (rect.x + 12, rect.y + 10 + index * 17))

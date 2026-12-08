@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from dotenv import load_dotenv
+load_dotenv()
+
 import os
 from pathlib import Path
 
@@ -7,13 +10,19 @@ WIDTH = 1024
 HEIGHT = 720
 FPS = 60
 TITLE = "Skill Issue 95"
+MIN_CHECK_SECONDS = 1.0
+SMILE_HOLD_SECONDS = 0.5
+MAX_CHECK_SECONDS = 3.0
+RETRY_CHECK_SECONDS = 2.0
+MAX_CONVERSATION_TURNS = 6
+OPEN_TRUST_THRESHOLD = 0.6
 ROOT = Path.cwd().resolve()
 SANDBOX_PATH = ROOT / "sandbox_files"
 BACKUP_PATH = ROOT / "sandbox_backup"
 
 PROVIDERS = {
-    "groq": ("https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile"),
-    "gemini": (
+"groq": ("https://api.groq.com/openai/v1/chat/completions",
+         "openai/gpt-oss-120b"),    "gemini": (
         "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         "gemini-2.0-flash",
     ),
@@ -41,10 +50,6 @@ DIFFICULTY = {
         "flock_radius": 190.0, "flock_center_force": 0.025,
         "flock_velocity_force": 0.08, "bounce_damping": 0.7,
         "top_margin": 35.0, "bottom_margin": 100.0,
-        "personality_force": {"savvy": 1.25, "jolly": 0.85, "weepy": 0.64, "sarcastic": 0.51},
-        "personality_drain": {"savvy": 0.75, "jolly": 1.0, "weepy": 1.8, "sarcastic": 1.0},
-        "personality_recovery": {"savvy": 1.0, "jolly": 1.0, "weepy": 0.75, "sarcastic": 1.0},
-        "personality_seek": {"savvy": 0.0, "jolly": 18.0, "weepy": 0.0, "sarcastic": 0.0},
     },
     "normal": {
         "flee_radius": 170.0, "repulsion_strength": 520.0, "max_speed": 700.0,
@@ -59,10 +64,6 @@ DIFFICULTY = {
         "flock_radius": 190.0, "flock_center_force": 0.025,
         "flock_velocity_force": 0.08, "bounce_damping": 0.7,
         "top_margin": 35.0, "bottom_margin": 100.0,
-        "personality_force": {"savvy": 1.25, "jolly": 0.85, "weepy": 0.64, "sarcastic": 0.51},
-        "personality_drain": {"savvy": 0.75, "jolly": 1.0, "weepy": 1.8, "sarcastic": 1.0},
-        "personality_recovery": {"savvy": 1.0, "jolly": 1.0, "weepy": 0.75, "sarcastic": 1.0},
-        "personality_seek": {"savvy": 0.0, "jolly": 18.0, "weepy": 0.0, "sarcastic": 0.0},
     },
     "hard": {
         "flee_radius": 220.0, "repulsion_strength": 720.0, "max_speed": 1400.0,
@@ -77,10 +78,6 @@ DIFFICULTY = {
         "flock_radius": 190.0, "flock_center_force": 0.025,
         "flock_velocity_force": 0.08, "bounce_damping": 0.7,
         "top_margin": 35.0, "bottom_margin": 100.0,
-        "personality_force": {"savvy": 1.25, "jolly": 0.85, "weepy": 0.64, "sarcastic": 0.51},
-        "personality_drain": {"savvy": 0.75, "jolly": 1.0, "weepy": 1.8, "sarcastic": 1.0},
-        "personality_recovery": {"savvy": 1.0, "jolly": 1.0, "weepy": 0.75, "sarcastic": 1.0},
-        "personality_seek": {"savvy": 0.0, "jolly": 18.0, "weepy": 0.0, "sarcastic": 0.0},
     },
 }
 for _settings in DIFFICULTY.values():

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import Any
 
@@ -13,22 +13,33 @@ class SmileUpdate:
 
 
 @dataclass(frozen=True)
-class UserExcuse:
-    file: str
-    text: str
-
-
-@dataclass(frozen=True)
 class BrainThinking:
     file: str
+    request_id: int = 0
 
 
 @dataclass(frozen=True)
-class BrainVerdict:
+class BrainTurnResult:
     file: str
+    request_id: int
+    turn_number: int
+    total_turns: int
+    final: bool
     unlock: bool
     reply: str
+    scores: dict[str, float]
+    trust_change: float
+    trust: float
+    provider: str
+    model: str
     actions: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BrainFailure:
+    file: str
+    message: str
+    request_id: int = 0
 
 
 @dataclass(frozen=True)

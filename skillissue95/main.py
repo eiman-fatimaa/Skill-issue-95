@@ -4,19 +4,20 @@ import argparse
 import logging
 import sys
 import time
+from pathlib import Path
 
 import pygame
 
 from .audio import Audio
 from .brain import AIBrain
 from .bus import (
-    BrainThinking, BrainVerdict, CameraStatus, EventBus, LogLine, SmileUpdate,
+    BrainFailure, BrainTurnResult, CameraStatus, EventBus, LogLine, SmileUpdate,
 )
-from .config import DIFFICULTY_DEFAULT, FPS, HEIGHT, SANDBOX_PATH, TITLE, WIDTH
+from .config import DIFFICULTY_DEFAULT, FPS, HEIGHT, TITLE, WIDTH
+from .interrogation import InterrogationSession
 from .llm import make_llm
 from .memory import FileMemory
 from .physics import World
-from .personalities import PERSONALITIES, get_personality
 from .sandbox import FileSandbox, SandboxError
 from .ui.desktop import Desktop
 from .ui.fx import Effects
@@ -26,7 +27,6 @@ from .vision import VisionWorker
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
-
 
 def _draw_splash(screen: pygame.Surface, elapsed: float) -> None:
     screen.fill(TEAL)
@@ -44,7 +44,6 @@ def _draw_splash(screen: pygame.Surface, elapsed: float) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--debug", action="store_true")
-    parser.add_argument("--force-personality", choices=tuple(PERSONALITIES))
     args, _ = parser.parse_known_args(sys.argv[1:])
     debug_enabled = args.debug
     pygame.init()
@@ -58,7 +57,7 @@ def main() -> None:
 
     bus = EventBus()
     sandbox = FileSandbox()
-    memory = FileMemory(force_personality=args.force_personality)
+    memory = FileMemory()
     for name in sandbox.list():
         memory.get(name, name)
     brain = AIBrain(bus, sandbox, memory, make_llm())
@@ -75,22 +74,18 @@ def main() -> None:
     smile_status, smile_score = "NONE", 0.0
     camera_state = "MISSING"
     state = "boot"
-    selected: str | None = None
-    selected_key: str | None = None
-    reply = ""
+    opened_file_name = ""
+    opened_file_text = ""
+    interrogation = InterrogationSession()
     started = time.monotonic()
     bsod_started = 0.0
     last_warning = False
-    ignore_brain_results = False
     start_menu = False
     last_frame = started
     running = True
     llm_ready = brain.llm is not None
     desktop.log("Folder Service ready. Sandbox: sandbox_files")
-    desktop.log("LLM provider connected" if llm_ready else "Offline Folder Service active")
-    if args.force_personality:
-        desktop.log(f"Debug: all files assigned to {args.force_personality}.")
-
+    desktop.log("LLM provider configured" if llm_ready else "Offline Folder Service active")
     def sync_world() -> None:
         current_files = sandbox.list()
         known_names = {record.name for record in memory.records.values()}
@@ -98,14 +93,22 @@ def main() -> None:
             if name not in known_names:
                 memory.get(name, name)
         pairs = []
-        personalities = {}
         for record in memory.records.values():
             record.hidden = record.name not in current_files
             if not record.hidden:
                 pairs.append((record.original_name, record.name))
-                personalities[record.original_name] = record.personality
-        world.replace(pairs, personalities=personalities)
+        world.replace(pairs)
         world.mood = memory.mood.value
+
+    def close_conversation() -> None:
+        active = interrogation.state in {"interrogate", "thinking"}
+        key = interrogation.selected_key
+        interrogation.close(brain)
+        if active:
+            record = memory.records.get(key) if key else None
+            if record:
+                record.attempts += 1
+            desktop.log("Interrogation abandoned; counted as a failed attempt.", "warning")
 
     sync_world()
 
@@ -125,11 +128,8 @@ def main() -> None:
                 memory.reset()
                 for name in sandbox.list():
                     memory.get(name, name)
+                interrogation.close(brain)
                 state = "desktop"
-                selected = None
-                selected_key = None
-                reply = ""
-                ignore_brain_results = True
                 sync_world()
                 desktop.log("System restored from pristine sandbox backup")
 
@@ -137,17 +137,39 @@ def main() -> None:
                 if event.type == pygame.QUIT:
                     running = False
                     continue
+                if event.type == pygame.MOUSEWHEEL and state in {"interrogate", "thinking"}:
+                    interrogation.scroll(event.y)
+                    continue
+                if desktop.handle_dialog_close_event(event, state):
+                    if state == "accepted":
+                        state = "open"
+                    elif state == "open":
+                        state = "desktop"
+                    else:
+                        close_conversation()
+                        state = interrogation.state
+                    continue
+                if (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE
+                        and state == "accepted"):
+                    state = "open"
+                    continue
+                if (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE
+                        and state in {"interrogate", "thinking", "error"}):
+                    close_conversation()
+                    state = interrogation.state
+                    start_menu = False
+                    continue
                 if desktop.handle_vibe_dialog_event(event, now_time):
                     continue
                 if desktop.handle_menu_event(
                         event, world, state,
                         locked=(state == "desktop" and not lock_override
-                                and not vision.access_granted)):
+                                and desktop.vibe_dialog_state != "unlocked")):
                     continue
                 if event.type == pygame.KEYDOWN:
                     if event.key == pygame.K_F12:
                         brain.cancel_pending()
-                        ignore_brain_results = True
+                        close_conversation()
                         state, bsod_started = "bsod", time.monotonic()
                         audio.play("glitch")
                         continue
@@ -157,8 +179,7 @@ def main() -> None:
                         continue
                     if event.key == pygame.K_F2:
                         if brain.busy:
-                            brain.cancel_pending()
-                            ignore_brain_results = True
+                            close_conversation()
                         try:
                             action = sandbox.undo_last()
                         except SandboxError as error:
@@ -183,24 +204,28 @@ def main() -> None:
                         scanlines = not scanlines
                         continue
                     if event.key == pygame.K_ESCAPE:
-                        if state in {"interrogate", "thinking", "verdict", "open", "about"}:
-                            if state == "thinking":
-                                brain.cancel_pending()
-                                ignore_brain_results = True
+                        if state in {"verdict", "open", "about"}:
                             state = "desktop"
-                            selected = None
-                            selected_key = None
                             start_menu = False
                         else:
                             running = False
                         continue
                     if state == "interrogate":
                         if event.key == pygame.K_RETURN:
-                            if selected and text_input.text.strip():
-                                if brain.submit(selected, text_input.text.strip(),
-                                                smile_status, smile_score):
-                                    desktop.log(f"> excuse for {selected}: {text_input.text.strip()[:50]}")
-                                    state = "thinking"
+                            if not lock_override and not vision.access_granted:
+                                desktop.log(
+                                    "Vibe check required before sending another answer.",
+                                    "warning",
+                                )
+                                continue
+                            if interrogation.selected and text_input.text.strip():
+                                excuse = text_input.text.strip()
+                                if interrogation.submit(
+                                        brain, excuse, now=now_time):
+                                    desktop.log(
+                                        f"> excuse for {interrogation.selected}: {excuse[:50]}"
+                                    )
+                                    state = interrogation.state
                                     audio.play("ding")
                                 else:
                                     desktop.log("Folder Service is busy; please try again shortly.",
@@ -208,14 +233,16 @@ def main() -> None:
                             continue
                         text_input.handle_event(event)
                         continue
+                    if state == "accepted" and event.key in {
+                            pygame.K_RETURN, pygame.K_SPACE}:
+                        state = "open"
+                        continue
                     if state in {"verdict", "open", "about"} and event.key in {
                             pygame.K_RETURN, pygame.K_SPACE}:
                         state = "desktop"
-                        selected = None
-                        selected_key = None
                         continue
                 if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                    if (state == "desktop" and not vision.access_granted
+                    if (state == "desktop" and desktop.vibe_dialog_state != "unlocked"
                             and desktop.lock_continue_rect().collidepoint(event.pos)):
                         lock_override = True
                         desktop.log("Vibe lock bypassed; continuing to desktop.")
@@ -235,21 +262,21 @@ def main() -> None:
                 if desktop.handle_window_event(event):
                     continue
                 if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                    if state == "desktop" and not start_menu and not (not lock_override and not vision.access_granted):
+                    if (state == "desktop" and not start_menu
+                            and not (not lock_override
+                                     and desktop.vibe_dialog_state != "unlocked")):
                         if desktop.vibe_window.rect.collidepoint(event.pos):
                             continue
                         body = world.body_at(*event.pos)
                         if body:
                             record = memory.records.get(body.key)
                             if record:
-                                selected = record.name
-                                selected_key = body.key
-                                persona = get_personality(record.personality)
-                                reply = f"{persona.display_name}: {persona.opening_questions[0]}"
+                                interrogation.open(
+                                    record.name, body.key, record.trust,
+                                )
                                 text_input = TextInput()
-                                personality = PERSONALITIES[record.personality]
-                                desktop.log(f"{personality.display_name} assigned to {record.name}.")
-                                state = "interrogate"
+                                desktop.log(f"Conversation started with {record.name}.")
+                                state = interrogation.state
                                 audio.play("ding")
             for event in bus.drain():
                 if isinstance(event, CameraStatus):
@@ -258,81 +285,95 @@ def main() -> None:
                     desktop.log(event.message)
                 elif isinstance(event, SmileUpdate):
                     smile_status, smile_score = event.status, event.score
-                elif isinstance(event, BrainThinking):
-                    if not ignore_brain_results:
-                        state = "thinking"
-                elif isinstance(event, BrainVerdict):
-                    if not ignore_brain_results:
-                        target = memory.records.get(selected_key) if selected_key else None
+                elif isinstance(event, BrainTurnResult):
+                    verdict_key = interrogation.selected_key
+                    if interrogation.handle_event(event):
+                        state = interrogation.state
+                        categories = ", ".join(
+                            f"{category}={score:.2f}"
+                            for category, score in event.scores.items()
+                        )
+                        desktop.log(
+                            f"provider={event.provider} model={event.model} "
+                            f"turn={event.turn_number}/{event.total_turns} "
+                            f"trust_change={event.trust_change:+.3f} trust={event.trust:.2f} "
+                            f"categories={categories}"
+                        )
                         body = next((item for item in world.bodies
-                                     if item.key == selected_key), None)
-                        impact = (body.x, body.y) if body else None
-                        reply = event.reply
-                        if event.actions:
-                            reply += "  (" + "; ".join(event.actions) + ")"
-                        if event.unlock:
-                            state = "open"
-                        else:
-                            persona = get_personality(target.personality if target else "sarcastic")
-                            attempt = target.attempts if target else 1
-                            taunt = persona.ragebait_lines[(attempt - 1) % len(persona.ragebait_lines)]
-                            question = persona.opening_questions[attempt % len(persona.opening_questions)]
-                            reply = f"{persona.display_name}: {taunt} {question}"
-                            text_input = TextInput()
-                            state = "interrogate"
-                        effects.trigger_shake(7 if not event.unlock else 2)
-                        audio.play("success" if event.unlock else "error")
-                        desktop.log(("< " if event.unlock else "! ") + event.reply)
-                        sync_world()
-                        if event.actions and impact:
-                            color = {
-                                "savvy": NAVY, "jolly": OLIVE, "weepy": NAVY,
-                                "sarcastic": MAROON,
-                            }.get(target.personality if target else "", WHITE)
-                            effects.burst(*impact, color=color)
-                        if impact:
-                            nearby = sorted(
-                                (item for item in world.bodies
-                                 if item.key != selected_key
-                                 and (item.x - impact[0]) ** 2 + (item.y - impact[1]) ** 2 < 230 ** 2),
-                                key=lambda item: (item.x - impact[0]) ** 2 + (item.y - impact[1]) ** 2,
+                                     if item.key == verdict_key), None)
+                        if body and event.trust_change:
+                            points = f"{event.trust_change:+.3f}".rstrip("0").rstrip(".")
+                            effects.float_text(
+                                body.x, body.y - 36, f"{points} TRUST",
+                                color=WHITE if event.trust_change > 0 else MAROON,
                             )
-                            if nearby:
-                                heckles = {
-                                    "savvy": "I saw that coming.",
-                                    "jolly": "Great effort, everybody!",
-                                    "weepy": "I hope they remember to say sorry.",
-                                    "sarcastic": "Truly a historic interaction.",
-                                }
-                                witness = memory.records.get(nearby[0].key)
-                                if witness:
-                                    desktop.log(
-                                        f"{witness.personality.title()}: "
-                                        f"{heckles[witness.personality]}"
+                        for action in event.actions:
+                            desktop.log(f"Sandbox action: {action}", "action")
+                        if event.final:
+                            impact = (body.x, body.y) if body else None
+                            effects.trigger_shake(7 if not event.unlock else 2)
+                            audio.play("success" if event.unlock else "error")
+                            desktop.log(("OPEN: " if event.unlock else "REFUSED: ") + event.reply)
+                            sync_world()
+                            if event.actions and impact:
+                                effects.burst(*impact, color=MAROON)
+                            if event.unlock:
+                                opened_file_name = event.file
+                                if Path(event.file).suffix.lower() in {".txt", ".md"}:
+                                    try:
+                                        opened_file_text = sandbox.read_text(event.file)
+                                    except SandboxError as error:
+                                        opened_file_text = (
+                                            f"Access granted, but the preview failed: {error}"
+                                        )
+                                        desktop.log(
+                                            f"Could not preview {event.file}: {error}", "error",
+                                        )
+                                else:
+                                    opened_file_text = (
+                                        "Access granted. This file has no text preview."
                                     )
-                        if event.unlock:
-                            try:
-                                reply = sandbox.read_text(event.file)
-                            except (SandboxError, OSError):
-                                pass
+                                scored = ", ".join(
+                                    f"{category.title()} {score:.2f}"
+                                    for category, score in event.scores.items()
+                                    if score > 0
+                                )
+                                desktop.acceptance_details = (
+                                    f"Scores: {scored or 'none'} | "
+                                    f"Trust {event.trust_change:+.3f}"
+                                )
+                                state = "accepted"
+                        else:
+                            text_input = TextInput()
+                elif isinstance(event, BrainFailure):
+                    if interrogation.handle_event(event):
+                        state = interrogation.state
+                        desktop.log(
+                            f"Interrogation worker failed: {event.message}", "error"
+                        )
                 elif isinstance(event, LogLine):
                     desktop.log(event.text, event.kind)
 
-            if ignore_brain_results and not brain.busy:
-                ignore_brain_results = False
+            offline_reply = interrogation.check_timeout(brain, now_time)
+            if offline_reply is not None:
+                state = interrogation.state
+                text_input = TextInput()
+                desktop.log(f"Interrogation timed out; offline reply: {offline_reply}", "warning")
 
-            if (not lock_override and not vision.access_granted
-                    and state in {"interrogate", "thinking", "verdict", "open"}):
-                brain.cancel_pending()
-                ignore_brain_results = True
-                state, selected, selected_key, reply = "desktop", None, None, ""
+            access_granted = vision.access_granted
+            if (not lock_override and not access_granted
+                    and state in {"verdict", "open"}):
+                close_conversation()
+                state = interrogation.state
 
-            desktop.update_vibe_dialog(now_time, lock_override or vision.access_granted)
-            locked = state == "desktop" and not lock_override and not vision.access_granted
+            desktop.update_vibe_dialog(now_time, access_granted)
+            locked = (
+                state == "desktop" and not lock_override
+                and desktop.vibe_dialog_state != "unlocked"
+            )
 
             if memory.mood.value >= 1.0 and state != "bsod":
-                brain.cancel_pending()
-                ignore_brain_results = True
+                close_conversation()
                 state, bsod_started = "bsod", time.monotonic()
             if memory.mood.value > 0.8 and not last_warning:
                 desktop.log("FINAL WARNING: the Folder Service has had enough.", "warning")
@@ -348,10 +389,21 @@ def main() -> None:
             elif state == "bsod":
                 effects.draw_bsod(screen, now_time - bsod_started)
             else:
+                display_name = (
+                    opened_file_name if state in {"accepted", "open"}
+                    else interrogation.selected
+                )
+                display_reply = opened_file_text if state == "open" else interrogation.reply
                 desktop.draw(
-                    screen, world, memory, sandbox, vision, state, selected, smile_status,
-                    smile_score, text_input, reply, camera_message, now_ticks, locked,
+                    screen, world, memory, sandbox, vision, state, display_name,
+                    smile_status, smile_score, text_input, display_reply,
+                    camera_message, now_ticks, locked,
                     camera_state=camera_state, debug_enabled=debug_enabled,
+                    error_message=interrogation.error_message or "",
+                    chat_messages=interrogation.messages,
+                    chat_scroll=interrogation.scroll_offset,
+                    round_label=interrogation.round_label,
+                    chat_access_granted=lock_override or access_granted,
                 )
                 if start_menu:
                     menu = pygame.Rect(4, HEIGHT - 220, 205, 180)

@@ -2,11 +2,11 @@ from skillissue95.physics import World
 from skillissue95.config import DIFFICULTY
 
 
-def test_world_tracks_personality_and_updates_bodies() -> None:
+def test_world_tracks_file_identity_and_updates_bodies() -> None:
     world = World(800, 600)
-    world.replace([("identity.txt", "renamed.txt")],
-                  personalities={"identity.txt": "weepy"})
-    assert world.bodies[0].personality == "weepy"
+    world.replace([("identity.txt", "renamed.txt")])
+    assert world.bodies[0].key == "identity.txt"
+    assert world.bodies[0].name == "renamed.txt"
     world.update(1 / 60, (100, 130))
     assert world.bodies[0].stamina < 1.0
 
