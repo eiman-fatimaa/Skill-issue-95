@@ -138,10 +138,6 @@ def main() -> None:
                     running = False
                     continue
                 if desktop.handle_vibe_dialog_event(event, now_time):
-                    if desktop.bypass_requested:
-                        desktop.bypass_requested = False
-                        lock_override = True
-                        desktop.log("Vibe lock bypassed; continuing to desktop.")
                     continue
                 if desktop.handle_menu_event(
                         event, world, state,
@@ -156,8 +152,9 @@ def main() -> None:
                         audio.play("glitch")
                         continue
                     if event.key == pygame.K_F1:
-                        lock_override = not lock_override
-                        desktop.log(f"Vibe lock {'bypassed' if lock_override else 'enabled'}")
+                        if debug_enabled:
+                            lock_override = not lock_override
+                            desktop.log(f"Debug vibe lock {'bypassed' if lock_override else 'enabled'}")
                         continue
                     if event.key == pygame.K_F2:
                         if brain.busy:
@@ -302,12 +299,18 @@ def main() -> None:
                                     "jolly": "Great effort, everybody!",
                                     "weepy": "I hope they remember to say sorry.",
                                     "sarcastic": "Truly a historic interaction.",
+                                    "showoff": "Watch and learn, pal!",
+                                    "hoarder": "Keep your paws off the stash, chief.",
+                                    "napper": "Wake me when something interesting happens.",
+                                    "copycat": "I was about to say that too.",
+                                    "drama_queen": "What a twist! I need a moment!",
+                                    "know_it_all": "I knew that would happen.",
                                 }
                                 witness = memory.records.get(nearby[0].key)
                                 if witness:
                                     desktop.log(
                                         f"{witness.personality.title()}: "
-                                        f"{heckles[witness.personality]}"
+                                        f"{heckles.get(witness.personality, 'Not bad. Keep going, pal.')}"
                                     )
                         if event.unlock:
                             try:
@@ -320,14 +323,10 @@ def main() -> None:
             if ignore_brain_results and not brain.busy:
                 ignore_brain_results = False
 
-            if (not lock_override and not vision.access_granted
-                    and state in {"interrogate", "thinking", "verdict", "open"}):
-                brain.cancel_pending()
-                ignore_brain_results = True
-                state, selected, selected_key, reply = "desktop", None, None, ""
-
-            desktop.update_vibe_dialog(now_time, lock_override or vision.access_granted)
-            locked = state == "desktop" and not lock_override and not vision.access_granted
+            desktop.update_vibe_dialog(now_time, (debug_enabled and lock_override)
+                                       or vision.access_granted)
+            locked = state == "desktop" and not (debug_enabled and lock_override) \
+                and not vision.access_granted
 
             if memory.mood.value >= 1.0 and state != "bsod":
                 brain.cancel_pending()

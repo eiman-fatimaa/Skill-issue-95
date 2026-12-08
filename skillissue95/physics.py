@@ -213,8 +213,8 @@ class World:
             body.vy *= p["damping"]
             speed = math.hypot(body.vx, body.vy)
             personality_speed = {
-                "showoff": 1250.0, "hoarder": 760.0, "napper": 230.0,
-                "copycat": 850.0, "drama_queen": 1100.0, "know_it_all": 1000.0,
+                "showoff": 1250.0, "hoarder": 900.0, "napper": 900.0,
+                "copycat": 900.0, "drama_queen": 1100.0, "know_it_all": 1000.0,
             }.get(personality.id, p["max_speed"])
             if personality.id == "drama_queen":
                 personality_speed *= dash

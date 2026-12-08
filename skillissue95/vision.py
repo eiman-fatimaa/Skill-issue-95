@@ -76,6 +76,8 @@ class VisionWorker:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._camera = None
+        self._pending_frame: Any = None
+        self._blank_frame_count = 0
         self._camera_factory, self._detector = camera_factory, detector
         self.model_path = Path(model_path)
         self._model_download_attempted = False
@@ -190,7 +192,13 @@ class VisionWorker:
 
     def _open_camera(self, cv2):
         factory = self._camera_factory or cv2.VideoCapture
-        backends = [getattr(cv2, "CAP_DSHOW", 700), getattr(cv2, "CAP_ANY", 0)]
+        # Media Foundation tends to return live frames more reliably on Windows;
+        # retain DirectShow and CAP_ANY as fallbacks for other camera drivers.
+        backends = [
+            getattr(cv2, "CAP_MSMF", 1400),
+            getattr(cv2, "CAP_DSHOW", 700),
+            getattr(cv2, "CAP_ANY", 0),
+        ]
         indices = list(dict.fromkeys([self.camera_index, 0, 1, 2, 3]))
         for backend in backends:
             for index in indices:
@@ -199,11 +207,33 @@ class VisionWorker:
                     camera = factory(index, backend)
                     if camera.isOpened():
                         camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                        return camera
+                        # Some Windows backends report isOpened() before their
+                        # capture stream is ready. Probe briefly and reject a
+                        # backend that never supplies a frame, so the next
+                        # backend/device can be tried instead of looping on LOST.
+                        for _ in range(10):
+                            ok, frame = camera.read()
+                            if ok and self._usable_frame(frame):
+                                self._pending_frame = frame
+                                self._blank_frame_count = 0
+                                return camera
+                            if self._stop.wait(0.1):
+                                camera.release()
+                                return None
                     camera.release()
                 except Exception:
                     continue
         return None
+
+    @staticmethod
+    def _usable_frame(frame) -> bool:
+        """Reject empty or entirely black frames returned by unavailable devices."""
+        if frame is None or not getattr(frame, "size", 0):
+            return False
+        try:
+            return int(frame.max()) > 1
+        except (AttributeError, TypeError, ValueError):
+            return False
 
     @staticmethod
     def _blendshape_values(result) -> tuple[float, float, bool]:
@@ -240,18 +270,29 @@ class VisionWorker:
                         self._set_camera_state("CONNECTED", "Camera connected.")
 
                     stage = "camera_read"
-                    ok, frame = camera.read()
-                    if not ok or frame is None:
+                    frame = self._pending_frame
+                    self._pending_frame = None
+                    ok = frame is not None
+                    if not ok:
+                        ok, frame = camera.read()
+                    if not ok or not self._usable_frame(frame):
+                        self._pending_frame = None
                         self.latest_frame = None
                         self.latest_frame_time = 0.0
                         self._mark_bad_frame()
                         self._set_camera_state("LOST", "No camera. No vibes. No access.")
                         camera.release()
                         camera = self._camera = None
+                        self._pending_frame = None
                         self._stop.wait(2.0)
                         continue
+                    self._blank_frame_count = 0
                     frame = cv2.flip(frame, 1)
                     timestamp = time.monotonic()
+                    # Keep the live preview independent from face detection so a
+                    # detector hiccup cannot leave a connected camera looking blank.
+                    self.latest_frame = frame
+                    self.latest_frame_time = timestamp
                     if self.latest_frame_time and timestamp - self.latest_frame_time > 0.5:
                         self.gate.fail(timestamp)
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -271,6 +312,7 @@ class VisionWorker:
                             except Exception:
                                 pass
                         camera = self._camera = None
+                        self._pending_frame = None
                         self._stop.wait(2.0)
                     else:
                         if stage == "setup" and camera is None:

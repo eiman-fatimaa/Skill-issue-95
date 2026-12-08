@@ -221,12 +221,22 @@ class AIBrain:
                 ) * 0.18 - penalty
                 record.trust = max(0.0, min(1.0, record.trust + delta))
                 record.grudge = max(0.0, min(1.0, record.grudge + penalty))
+                one_answer_unlock = (
+                    personality.id in {
+                        "showoff", "hoarder", "napper", "copycat",
+                        "drama_queen", "know_it_all",
+                    }
+                    and float(scores.get("specificity", 0.0)) >= 0.55
+                    and float(scores.get("sincerity", 0.0)) >= 0.65
+                    and not scores.get("contradiction", False)
+                    and not repeated
+                )
                 record.history.append(excuse.strip()[:300])
                 record.history[:] = record.history[-5:]
                 self.memory.mood.last_smile_quality = max(0.0, min(1.0, smile_quality))
                 self.memory.mood.lie_count += int(repeated or smile_status == "FAKE")
                 self.memory.mood.adjust(0.035 if repeated else -0.005)
-                unlock = record.trust >= personality.unlock_threshold
+                unlock = record.trust >= personality.unlock_threshold or one_answer_unlock
                 if personality.id == "sarcastic":
                     unlock = unlock and float(scores.get("humor", 0.0)) >= 0.6
                 if personality.id == "savvy" and scores.get("contradiction"):

@@ -27,7 +27,6 @@ class Desktop:
         self.context_menu_pos: tuple[int, int] | None = None
         self.context_menu_level = "root"
         self.vibe_dialog_state = "checking"
-        self.bypass_requested = False
         self.check_started = time.monotonic()
         self.failure_started: float | None = None
         self.failure_text: str | None = None
@@ -70,7 +69,6 @@ class Desktop:
                                  now: float | None = None) -> bool:
         if (self.vibe_dialog_state == "failed" and event.type == pygame.MOUSEBUTTONDOWN
                 and event.button == 1 and self._vibe_dialog_ok_rect().collidepoint(event.pos)):
-            self.bypass_requested = True
             self.start_checking(now)
             return True
         return False
@@ -271,32 +269,19 @@ class Desktop:
     ) -> None:
         surface.fill(TEAL)
         self._blit_wallpaper(surface)
-        for body in world.bodies:
-            hovered = pygame.Rect(int(body.x) - 74, int(body.y) - 42, 148, 134).collidepoint(
-                pygame.mouse.get_pos())
-            self._icon(surface, body.name, int(body.x), int(body.y),
-                       selected == body.name, hovered)
-            bar_x, bar_y = int(body.x) - 13, int(body.y) + 84
-            pygame.draw.rect(surface, DARK, (bar_x, bar_y, 27, 4))
-            pygame.draw.rect(surface, OLIVE, (bar_x, bar_y, int(27 * body.stamina), 4))
+        if not locked:
+            for body in world.bodies:
+                hovered = pygame.Rect(int(body.x) - 74, int(body.y) - 42, 148, 134).collidepoint(
+                    pygame.mouse.get_pos())
+                self._icon(surface, body.name, int(body.x), int(body.y),
+                           selected == body.name, hovered)
+                bar_x, bar_y = int(body.x) - 13, int(body.y) + 84
+                pygame.draw.rect(surface, DARK, (bar_x, bar_y, 27, 4))
+                pygame.draw.rect(surface, OLIVE, (bar_x, bar_y, int(27 * body.stamina), 4))
 
         self.vibe_window.draw(surface)
         status_color = OLIVE if smile_status == "GENUINE" else MAROON if smile_status == "FAKE" else DARK
-        pygame.draw.rect(surface, WHITE, (self.vibe_window.rect.x + 10,
-                                          self.vibe_window.rect.y + 34, 128, 90))
-        if vision and vision.latest_frame is not None:
-            try:
-                frame = vision.latest_frame
-                rgb = frame[:, :, ::-1].transpose(1, 0, 2).copy()
-                preview = pygame.surfarray.make_surface(rgb)
-                preview = pygame.transform.scale(preview, (124, 86))
-                surface.blit(preview, (self.vibe_window.rect.x + 12,
-                                       self.vibe_window.rect.y + 36))
-            except (ValueError, pygame.error):
-                pass
-        else:
-            no_cam = font(11).render("CAMERA OFFLINE", False, BLACK)
-            surface.blit(no_cam, (self.vibe_window.rect.x + 23, self.vibe_window.rect.y + 71))
+        self._draw_camera_preview(surface, vision)
         pygame.draw.rect(surface, DARK, (self.vibe_window.rect.x + 153,
                                         self.vibe_window.rect.y + 48, 145, 15))
         pygame.draw.rect(surface, status_color, (self.vibe_window.rect.x + 154,
@@ -328,6 +313,7 @@ class Desktop:
             self._draw_dialog(surface, state, selected, excuse_input, reply, now, speaker)
         if locked and self.vibe_dialog_state != "unlocked":
             self._draw_vibe_dialog(surface, camera_state, camera_message)
+            self._draw_camera_preview(surface, vision)
         self._draw_context_menu(surface)
         if debug_enabled:
             self._draw_debug_hud(surface, vision)
@@ -350,6 +336,25 @@ class Desktop:
         clock = datetime.now().strftime("%I:%M %p")
         time_text = font(12).render(clock, False, BLACK)
         surface.blit(time_text, (self.width - 96, self.height - 27))
+
+    def _draw_camera_preview(self, surface: pygame.Surface, vision) -> None:
+        x, y = self.vibe_window.rect.x + 10, self.vibe_window.rect.y + 34
+        pygame.draw.rect(surface, WHITE, (x, y, 128, 90))
+        frame = getattr(vision, "latest_frame", None) if vision else None
+        if frame is None:
+            label = font(11).render("CAMERA OFFLINE", False, BLACK)
+            surface.blit(label, (x + 13, y + 37))
+            return
+        try:
+            if frame.ndim != 3 or frame.shape[2] < 3:
+                raise ValueError("Camera frame must have at least three color channels")
+            rgb = frame[:, :, :3][:, :, ::-1].transpose(1, 0, 2).copy()
+            preview = pygame.surfarray.make_surface(rgb)
+            preview = pygame.transform.scale(preview, (124, 86))
+            surface.blit(preview, (x + 2, y + 2))
+        except (ValueError, IndexError, TypeError, pygame.error):
+            label = font(10).render("PREVIEW UNAVAILABLE", False, BLACK)
+            surface.blit(label, (x + 5, y + 37))
 
     def _draw_dialog(self, surface, state, selected, excuse_input, reply, now,
                      speaker: str = "your file") -> None:
@@ -446,7 +451,7 @@ class Desktop:
             button = self._vibe_dialog_ok_rect()
             pygame.draw.rect(surface, FACE, button)
             draw_bevel(surface, button)
-            label = font(12).render("Continue Anyway", False, BLACK)
+            label = font(12).render("Try Again", False, BLACK)
             surface.blit(label, label.get_rect(center=button.center))
 
     def _draw_debug_hud(self, surface: pygame.Surface, vision) -> None:
