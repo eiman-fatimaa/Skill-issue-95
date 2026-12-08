@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from .config import DIFFICULTY, DIFFICULTY_DEFAULT
 from .personalities import get_personality
 
 
@@ -14,7 +15,7 @@ class IconBody:
     y: float
     vx: float = 0.0
     vy: float = 0.0
-    radius: float = 24.0
+    radius: float = DIFFICULTY[DIFFICULTY_DEFAULT]["icon_radius"]
     mass: float = 1.0
     fear: float = 1.0
     stamina: float = 1.0
@@ -22,12 +23,16 @@ class IconBody:
 
 
 class World:
-    def __init__(self, width: int, height: int) -> None:
+    def __init__(self, width: int, height: int, difficulty: str = DIFFICULTY_DEFAULT) -> None:
+        if difficulty not in DIFFICULTY:
+            raise ValueError(f"Unknown difficulty: {difficulty}")
         self.width, self.height = width, height
+        self.difficulty = difficulty
+        self.params = DIFFICULTY[difficulty]
         self.bodies: list[IconBody] = []
         self.mood = 0.0
         self._accumulator = 0.0
-        self._fixed_dt = 1 / 120
+        self._fixed_dt = 1 / self.params["simulation_hz"]
         self._last_cursor: tuple[float, float] | None = None
         self._cursor_velocity = (0.0, 0.0)
         self._cursor_still = 0.0
@@ -51,9 +56,12 @@ class World:
                                 personality=personalities.get(key, "sarcastic"))
             self.bodies.append(body)
 
-    def body_at(self, x: float, y: float, radius: float = 31) -> IconBody | None:
+    def body_at(self, x: float, y: float, radius: float | None = None) -> IconBody | None:
+        radius = self.params["icon_hitbox_default_radius"] if radius is None else radius
         return next((body for body in reversed(self.bodies)
-                     if math.hypot(body.x - x, body.y - y) <= max(radius, body.radius)), None)
+                     if abs(body.x - x) <= max(radius, body.radius + self.params["icon_hitbox_extra"])
+                     and body.y - body.radius - self.params["icon_hitbox_top_extra"] <= y <= body.y + body.radius
+                     + self.params["icon_hitbox_bottom_extra"]), None)
 
     def update(self, dt: float, cursor: tuple[float, float], frozen: bool = False) -> None:
         if frozen:
@@ -61,58 +69,69 @@ class World:
         if self._last_cursor is not None:
             dx, dy = cursor[0] - self._last_cursor[0], cursor[1] - self._last_cursor[1]
             distance = math.hypot(dx, dy)
-            self._cursor_still = self._cursor_still + dt if distance < 3 else 0.0
-            scale = max(dt, 1 / 120)
+            self._cursor_still = (self._cursor_still + dt
+                                  if distance < self.params["cursor_still_distance"] else 0.0)
+            scale = max(dt, self._fixed_dt)
             speed = math.hypot(dx / scale, dy / scale)
-            if speed > 700:
-                self._cursor_velocity = (dx / scale * 700 / speed, dy / scale * 700 / speed)
+            speed_limit = self.params["cursor_speed_limit"]
+            if speed > speed_limit:
+                self._cursor_velocity = (dx / scale * speed_limit / speed,
+                                         dy / scale * speed_limit / speed)
             else:
                 self._cursor_velocity = (dx / scale, dy / scale)
         self._last_cursor = cursor
-        self._accumulator += min(dt, 0.1)
+        self._accumulator += min(dt, self.params["frame_delta_cap"])
         steps = 0
-        while self._accumulator >= self._fixed_dt and steps < 12:
+        while self._accumulator >= self._fixed_dt and steps < self.params["max_substeps"]:
             self._step(cursor, self._fixed_dt)
             self._accumulator -= self._fixed_dt
             steps += 1
 
     def _step(self, cursor: tuple[float, float], dt: float) -> None:
-        mood_scale = 1.0 + max(0.0, self.mood) * 1.8
-        cell_size = 64
+        p = self.params
+        mood_scale = 1.0 + max(0.0, self.mood) * p["mood_scale"]
+        cell_size = self.params["spatial_cell_size"]
         grid: dict[tuple[int, int], list[IconBody]] = {}
         for body in self.bodies:
             grid.setdefault((int(body.x // cell_size), int(body.y // cell_size)), []).append(body)
 
         for body in self.bodies:
             personality = get_personality(body.personality)
-            flee_radius, flee_force = 135.0, 360.0
-            if personality.id == "weepy":
-                flee_force, body.stamina = 230.0, min(1.0, body.stamina + dt * 0.09)
-            elif personality.id == "savvy":
-                flee_force = 450.0
-            elif personality.id == "jolly":
-                flee_force = 300.0
-            elif personality.id == "sarcastic":
-                flee_force = 185.0
-
-            target_x, target_y = cursor
-            if personality.id == "savvy":
-                target_x += self._cursor_velocity[0] * 0.15
-                target_y += self._cursor_velocity[1] * 0.15
+            flee_radius = p["flee_radius"]
+            flee_force = p["repulsion_strength"] * p["personality_force"][personality.id]
+            target_x = cursor[0] + self._cursor_velocity[0] * p["prediction_seconds"]
+            target_y = cursor[1] + self._cursor_velocity[1] * p["prediction_seconds"]
             dx, dy = body.x - target_x, body.y - target_y
             distance = max(1.0, math.hypot(dx, dy))
-            if distance < flee_radius * mood_scale and body.stamina > 0.02:
+            if distance < flee_radius * mood_scale and body.stamina > p["stamina_floor"]:
                 strength = flee_force * mood_scale * (1 - distance / (flee_radius * mood_scale))
-                if self._cursor_still > 0.8:
-                    strength *= 0.3
-                    body.stamina = min(1.0, body.stamina + dt * 0.5)
+                strength *= body.stamina
+                if self._cursor_still > p["cursor_still_duration"]:
+                    strength *= p["still_force_multiplier"]
+                    body.stamina = min(1.0, body.stamina + dt * p["still_stamina_recovery"])
                 body.vx += dx / distance * strength * dt
                 body.vy += dy / distance * strength * dt
-                body.stamina = max(0.0, body.stamina - dt * 0.14)
+                body.stamina = max(0.0, body.stamina - dt * p["stamina_drain"]
+                                   * p["personality_drain"][personality.id])
             else:
-                body.stamina = min(1.0, body.stamina + dt * 0.12)
-                if personality.id == "jolly" and distance > flee_radius * 1.4:
-                    body.vx += (target_x - body.x) / distance * 18 * dt
+                body.stamina = min(1.0, body.stamina + dt * p["stamina_recovery"]
+                                   * p["personality_recovery"][personality.id])
+                seek_strength = p["personality_seek"][personality.id]
+                if seek_strength and distance > flee_radius * 1.4:
+                    body.vx += (target_x - body.x) / distance * seek_strength * dt
+
+            edge = p["edge_avoidance_distance"]
+            left = p["icon_edge_x_extent"]
+            right = self.width - p["icon_edge_x_extent"]
+            top, bottom = body.radius + p["top_margin"], self.height - body.radius - p["bottom_margin"]
+            if body.x - left < edge:
+                body.vx += p["edge_avoidance_force"] * (edge - (body.x - left)) / edge * dt
+            if right - body.x < edge:
+                body.vx -= p["edge_avoidance_force"] * (edge - (right - body.x)) / edge * dt
+            if body.y - top < edge:
+                body.vy += p["edge_avoidance_force"] * (edge - (body.y - top)) / edge * dt
+            if bottom - body.y < edge:
+                body.vy -= p["edge_avoidance_force"] * (edge - (bottom - body.y)) / edge * dt
 
             cell_x, cell_y = int(body.x // cell_size), int(body.y // cell_size)
             for gx in range(cell_x - 1, cell_x + 2):
@@ -122,37 +141,41 @@ class World:
                             continue
                         ox, oy = body.x - other.x, body.y - other.y
                         separation = max(1.0, math.hypot(ox, oy))
-                        if separation < body.radius + other.radius + 6:
-                            body.vx += ox / separation * 70 * dt
-                            body.vy += oy / separation * 70 * dt
-            if self.mood > 0.55:
+                        if separation < body.radius + other.radius + p["separation_padding"]:
+                            body.vx += ox / separation * p["separation_force"] * dt
+                            body.vy += oy / separation * p["separation_force"] * dt
+            if self.mood > p["mood_flock_threshold"]:
                 neighbors = [
                     other for gx in range(cell_x - 2, cell_x + 3)
                     for gy in range(cell_y - 2, cell_y + 3)
                     for other in grid.get((gx, gy), [])
-                    if other is not body and math.hypot(body.x - other.x, body.y - other.y) < 190
+                    if other is not body and math.hypot(body.x - other.x, body.y - other.y) < p["flock_radius"]
                 ]
                 if neighbors:
                     center_x = sum(item.x for item in neighbors) / len(neighbors)
                     center_y = sum(item.y for item in neighbors) / len(neighbors)
                     mean_vx = sum(item.vx for item in neighbors) / len(neighbors)
                     mean_vy = sum(item.vy for item in neighbors) / len(neighbors)
-                    body.vx += ((center_x - body.x) * 0.025 + (mean_vx - body.vx) * 0.08) * dt
-                    body.vy += ((center_y - body.y) * 0.025 + (mean_vy - body.vy) * 0.08) * dt
+                    body.vx += ((center_x - body.x) * p["flock_center_force"]
+                                + (mean_vx - body.vx) * p["flock_velocity_force"]) * dt
+                    body.vy += ((center_y - body.y) * p["flock_center_force"]
+                                + (mean_vy - body.vy) * p["flock_velocity_force"]) * dt
 
-            body.vx *= 0.985
-            body.vy *= 0.985
+            body.vx *= p["damping"]
+            body.vy *= p["damping"]
             speed = math.hypot(body.vx, body.vy)
-            max_speed = 145 + self.mood * 100
+            max_speed = p["max_speed"]
             if speed > max_speed:
                 body.vx *= max_speed / speed
                 body.vy *= max_speed / speed
             body.x += body.vx * dt
             body.y += body.vy * dt
-            if body.x < body.radius or body.x > self.width - body.radius:
-                body.vx *= -0.7
-                body.x = min(self.width - body.radius, max(body.radius, body.x))
-            if body.y < body.radius + 35 or body.y > self.height - body.radius - 42:
-                body.vy *= -0.7
-                body.y = min(self.height - body.radius - 42, max(body.radius + 35, body.y))
+            if body.x < p["icon_edge_x_extent"] or body.x > self.width - p["icon_edge_x_extent"]:
+                body.vx *= -p["bounce_damping"]
+                body.x = min(self.width - p["icon_edge_x_extent"],
+                             max(p["icon_edge_x_extent"], body.x))
+            if body.y < body.radius + p["top_margin"] or body.y > self.height - body.radius - p["bottom_margin"]:
+                body.vy *= -p["bounce_damping"]
+                body.y = min(self.height - body.radius - p["bottom_margin"],
+                             max(body.radius + p["top_margin"], body.y))
 

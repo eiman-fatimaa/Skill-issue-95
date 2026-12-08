@@ -24,5 +24,8 @@ skillissue95 = "skillissue95.main:main"
 [tool.setuptools.packages.find]
 include = ["skillissue95*"]
 
+[tool.setuptools.package-data]
+skillissue95 = ["assets/*.png", "assets/*.jpg"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

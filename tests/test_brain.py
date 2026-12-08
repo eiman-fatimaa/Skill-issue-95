@@ -7,6 +7,7 @@ from skillissue95.brain import AIBrain
 from skillissue95.bus import EventBus
 from skillissue95.llm import OfflineLLM
 from skillissue95.memory import FileMemory, personality_for
+from skillissue95.personalities import PERSONALITIES
 from skillissue95.sandbox import FileSandbox, SandboxError
 
 
@@ -45,6 +46,23 @@ def test_file_identity_survives_rename_and_extension_personalities() -> None:
     assert personality_for("photo.png") == "jolly"
     assert personality_for("note.txt") == "weepy"
     assert personality_for("notes.pdf") == "sarcastic"
+
+
+def test_forced_personality_is_used_for_new_and_reset_records() -> None:
+    memory = FileMemory(force_personality="jolly")
+    assert memory.get("table.xlsx").personality == "jolly"
+    memory.reset()
+    assert memory.get("photo.png").personality == "jolly"
+
+
+def test_each_personality_has_distinct_policy_and_offline_lines() -> None:
+    assert len({personality.unlock_threshold for personality in PERSONALITIES.values()}) == 4
+    assert len({tuple(sorted(personality.trust_weights.items()))
+                for personality in PERSONALITIES.values()}) == 4
+    for personality in PERSONALITIES.values():
+        assert personality.tool_bias
+        assert all(len(personality.offline_lines[outcome]) >= 6
+                   for outcome in ("refuse", "unlock", "fake"))
 
 
 def test_brain_rename_tool_changes_only_the_selected_file() -> None:

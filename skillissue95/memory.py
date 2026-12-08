@@ -41,9 +41,10 @@ def personality_for(name: str, seed: int = 0) -> str:
 
 
 class FileMemory:
-    def __init__(self) -> None:
+    def __init__(self, force_personality: str | None = None) -> None:
         self.records: dict[str, FileRecord] = {}
         self.mood = GlobalMood()
+        self.force_personality = force_personality
 
     def get(self, original_name: str, current_name: str | None = None) -> FileRecord:
         if original_name not in self.records:
@@ -51,7 +52,7 @@ class FileMemory:
             self.records[original_name] = FileRecord(
                 name=name,
                 original_name=original_name,
-                personality=personality_for(original_name, len(self.records)),
+                personality=self.force_personality or personality_for(original_name, len(self.records)),
             )
         record = self.records[original_name]
         if current_name:

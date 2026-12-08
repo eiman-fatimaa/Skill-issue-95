@@ -232,15 +232,11 @@ class AIBrain:
                 if personality.id == "savvy" and scores.get("contradiction"):
                     unlock = False
                 if personality.id == "jolly":
-                    unlock = unlock and (
-                        smile_status in {"GENUINE", "FAKE"} or float(scores["kindness"]) >= 0.7
-                    )
+                    unlock = unlock and smile_status == "GENUINE" and float(scores["kindness"]) >= 0.4
                 if personality.id == "weepy":
                     unlock = unlock and (
                         float(scores["kindness"]) >= 0.5 or float(scores["sincerity"]) >= 0.65
                     )
-                if record.trust > 0.8 and smile_status == "GENUINE":
-                    unlock = True
                 outcome = "unlock" if unlock else ("fake" if smile_status == "FAKE" else "refuse")
             reply, calls = self._voice(record.personality, outcome, excuse, record, smile_status)
             if not isinstance(reply, str) or not reply.strip():
@@ -255,7 +251,7 @@ class AIBrain:
                 )
                 calls = [call for call in calls if validate_tool_call(call) is not None]
                 calls = (calls + repaired)[:3]
-            if not calls and not unlock and smile_status != "GENUINE":
+            if not calls and not unlock:
                 calls = self._offline_sabotage(record, name)
             if generation != self._generation:
                 return

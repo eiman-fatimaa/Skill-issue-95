@@ -3,14 +3,13 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 import random
-from typing import Any
-
 import pygame
 
 from ..physics import World
+from ..personalities import get_personality
 from ..sandbox import FileSandbox
 from .theme import (
-    BLACK, BLUE, DARK, FACE, HIGHLIGHT, MAROON, NAVY, OLIVE, SHADOW, TEAL, WHITE,
+    BLACK, DARK, FACE, MAROON, NAVY, OLIVE, TEAL, WHITE,
     draw_bevel, draw_window, font,
 )
 from .widgets import TextInput, Window
@@ -22,12 +21,134 @@ class Desktop:
         self.log_window = Window(pygame.Rect(width - 342, 72, 326, 295), "System Event Log")
         self.vibe_window = Window(pygame.Rect(width - 342, 380, 326, 226), "Vibe Meter")
         self.logs: list[tuple[str, str]] = []
+        self.wallpaper_source: pygame.Surface | None = None
+        self.background_mode = "Stretch"
+        self.wallpaper_cache: pygame.Surface | None = None
+        self.context_menu_pos: tuple[int, int] | None = None
+        self.context_menu_level = "root"
         self.lock_dither = pygame.Surface((width, height), pygame.SRCALPHA)
         for y in range(0, height - 38, 8):
             for x in range(0, width, 8):
                 if (x // 8 + y // 8) % 2 == 0:
                     pygame.draw.rect(self.lock_dither, (0, 0, 0, 70), (x, y, 8, 8))
         self.log("10:00:00  FolderSvc  desktop initialized")
+        self._load_wallpaper()
+
+    def _load_wallpaper(self) -> None:
+        asset_dirs = (Path(__file__).resolve().parents[1] / "assets",
+                      Path.cwd() / "assets")
+        candidates = [directory / filename for filename in ("wallpaper.png", "wallpaper.jpg")
+                      for directory in asset_dirs]
+        for path in candidates:
+            if not path.is_file():
+                continue
+            try:
+                self.wallpaper_source = pygame.image.load(str(path)).convert()
+                break
+            except (pygame.error, OSError):
+                continue
+        if self.wallpaper_source is None:
+            self.log("Wallpaper unavailable; using teal desktop.", "warning")
+        self.set_background_mode("Stretch")
+
+    def set_background_mode(self, mode: str) -> None:
+        if mode not in {"Center", "Tile", "Stretch"}:
+            raise ValueError(f"Unknown desktop background mode: {mode}")
+        self.background_mode = mode
+        size = (self.width, self.height - 38)
+        cached = pygame.Surface(size).convert()
+        cached.fill(TEAL)
+        image = self.wallpaper_source
+        if image is not None:
+            if mode == "Stretch":
+                image = pygame.transform.smoothscale(image, size)
+                cached.blit(image, (0, 0))
+            elif mode == "Center":
+                cached.blit(image, ((size[0] - image.get_width()) // 2,
+                                    (size[1] - image.get_height()) // 2))
+            else:
+                for y in range(0, size[1], image.get_height()):
+                    for x in range(0, size[0], image.get_width()):
+                        cached.blit(image, (x, y))
+        self.wallpaper_cache = cached
+
+    def _blit_wallpaper(self, surface: pygame.Surface) -> None:
+        if self.wallpaper_cache is None:
+            return
+        viewport = pygame.Rect(0, 0, self.width, self.height - 38)
+        panel = self.log_window.rect.clip(viewport)
+        if panel.width == 0 or panel.height == 0:
+            surface.blit(self.wallpaper_cache, (0, 0))
+            return
+        regions = (
+            pygame.Rect(0, 0, self.width, panel.top),
+            pygame.Rect(0, panel.bottom, self.width, viewport.bottom - panel.bottom),
+            pygame.Rect(0, panel.top, panel.left, panel.height),
+            pygame.Rect(panel.right, panel.top, viewport.right - panel.right, panel.height),
+        )
+        for area in regions:
+            if area.width > 0 and area.height > 0:
+                surface.blit(self.wallpaper_cache, area.topleft, area)
+
+    def handle_menu_event(self, event: pygame.event.Event, world: World,
+                          state: str, locked: bool = False) -> bool:
+        if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE and self.context_menu_pos:
+            self.context_menu_pos = None
+            return True
+        if event.type != pygame.MOUSEBUTTONDOWN:
+            return False
+        if event.button == 3 and state == "desktop" and not locked:
+            pos = event.pos
+            if (self.log_window.rect.collidepoint(pos) or self.vibe_window.rect.collidepoint(pos)
+                    or world.body_at(*pos)):
+                return False
+            x = min(pos[0], self.width - 160 - 172 - 164)
+            y = min(pos[1], self.height - 38 - 84)
+            self.context_menu_pos = (max(0, x), max(0, y))
+            self.context_menu_level = "root"
+            return True
+        if event.button != 1 or self.context_menu_pos is None:
+            return False
+        x, y = self.context_menu_pos
+        if pygame.Rect(x, y, 160, 28).collidepoint(event.pos):
+            self.context_menu_level = "properties"
+            return True
+        if self.context_menu_level in {"properties", "background"} and pygame.Rect(
+                x + 160, y, 172, 28).collidepoint(event.pos):
+            self.context_menu_level = "background"
+            return True
+        if self.context_menu_level == "background":
+            modes = ("Center", "Tile", "Stretch")
+            menu = pygame.Rect(x + 332, y, 164, 28 * len(modes))
+            if menu.collidepoint(event.pos):
+                mode = modes[(event.pos[1] - y) // 28]
+                self.set_background_mode(mode)
+                self.log(f"Desktop background: {mode}.")
+                self.context_menu_pos = None
+                return True
+        self.context_menu_pos = None
+        return False
+
+    def _draw_context_menu(self, surface: pygame.Surface) -> None:
+        if self.context_menu_pos is None:
+            return
+        x, y = self.context_menu_pos
+        self._menu_item(surface, pygame.Rect(x, y, 160, 28), "Properties", True)
+        if self.context_menu_level in {"properties", "background"}:
+            self._menu_item(surface, pygame.Rect(x + 160, y, 172, 28), "Background", True)
+        if self.context_menu_level == "background":
+            for index, mode in enumerate(("Center", "Tile", "Stretch")):
+                self._menu_item(surface, pygame.Rect(x + 332, y + index * 28, 164, 28),
+                                mode, mode == self.background_mode)
+
+    @staticmethod
+    def _menu_item(surface: pygame.Surface, rect: pygame.Rect, label: str,
+                   submenu: bool = False) -> None:
+        pygame.draw.rect(surface, FACE, rect)
+        draw_bevel(surface, rect)
+        surface.blit(font(14).render(label, False, BLACK), (rect.x + 10, rect.y + 6))
+        if submenu:
+            surface.blit(font(14).render(">", False, BLACK), (rect.right - 20, rect.y + 6))
 
     def log(self, text: str, kind: str = "info") -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
@@ -38,23 +159,75 @@ class Desktop:
         return self.log_window.handle_event(event) or self.vibe_window.handle_event(event)
 
     @staticmethod
-    def _icon(surface: pygame.Surface, name: str, x: int, y: int, selected: bool) -> None:
-        if selected:
-            pygame.draw.rect(surface, (0, 0, 128, 100), (x - 37, y - 15, 74, 83))
+    def _wrapped_label(name: str, face: pygame.font.Font, width: int = 136) -> list[str]:
+        lines: list[str] = []
+        remaining = name
+        for _ in range(2):
+            if not remaining:
+                break
+            end = len(remaining)
+            while end > 1 and face.size(remaining[:end])[0] > width:
+                end -= 1
+            if end < len(remaining):
+                split = remaining.rfind("_", 0, end + 1)
+                if split > 1:
+                    end = split + 1
+            lines.append(remaining[:end].rstrip())
+            remaining = remaining[end:].lstrip()
+        if remaining and lines:
+            last = lines[-1]
+            while last and face.size(last + "…")[0] > width:
+                last = last[:-1]
+            lines[-1] = last + "…"
+        return lines
+
+    @staticmethod
+    def _icon(surface: pygame.Surface, name: str, x: int, y: int, selected: bool,
+              hovered: bool = False) -> None:
+        hit_rect = pygame.Rect(x - 74, y - 42, 148, 134)
         extension = Path(name).suffix.lower()
-        color = {
-            ".txt": (255, 255, 255), ".md": (255, 255, 255), ".pdf": (210, 80, 80),
-            ".zip": (180, 160, 80), ".png": (80, 160, 110), ".xlsx": (50, 130, 70),
-        }.get(extension, (210, 210, 210))
-        pygame.draw.rect(surface, BLACK, (x - 13, y - 15, 27, 31))
-        pygame.draw.rect(surface, color, (x - 12, y - 16, 25, 30))
-        pygame.draw.polygon(surface, (220, 220, 220),
-                            [(x + 5, y - 16), (x + 13, y - 8), (x + 5, y - 8)])
+        badge_colors = {
+            ".txt": (0, 0, 128), ".md": (128, 0, 128), ".py": (0, 96, 160),
+            ".pdf": (180, 0, 0), ".zip": (128, 96, 0), ".png": (0, 128, 0),
+            ".xlsx": (0, 100, 0), ".csv": (0, 128, 128), ".docx": (16, 132, 208),
+        }
+        page = pygame.Rect(x - 34, y - 40, 68, 80)
+        if hovered:
+            pygame.draw.rect(surface, NAVY, hit_rect)
+        elif selected:
+            pygame.draw.rect(surface, NAVY, pygame.Rect(x - 38, y - 42, 76, 82))
+        pygame.draw.rect(surface, WHITE, page)
+        pygame.draw.rect(surface, BLACK, page, 2)
+        fold = 13
+        pygame.draw.polygon(surface, FACE,
+                            [(page.right - fold, page.top + 1), (page.right - 1, page.top + fold),
+                             (page.right - fold, page.top + fold)])
+        pygame.draw.line(surface, BLACK, (page.right - fold, page.top + 1),
+                         (page.right - fold, page.top + fold), 2)
+        pygame.draw.line(surface, BLACK, (page.right - fold, page.top + fold),
+                         (page.right - 1, page.top + fold), 2)
+        pygame.draw.line(surface, BLACK, (page.right - fold, page.top + 1),
+                         (page.right - 1, page.top + fold), 2)
         for offset in (0, 1, 2):
-            pygame.draw.line(surface, (90, 90, 90), (x - 7, y - 3 + offset * 5),
-                             (x + 7, y - 3 + offset * 5), 1)
-        label = font(12).render(name[:18], False, WHITE)
-        surface.blit(label, label.get_rect(center=(x, y + 28)))
+            yline = page.top + 28 + offset * 8
+            pygame.draw.line(surface, (128, 128, 128), (page.left + 9, yline),
+                             (page.right - 9, yline), 1)
+        badge = pygame.Rect(x - 23, y + 12, 46, 16)
+        pygame.draw.rect(surface, badge_colors.get(extension, (96, 96, 96)), badge)
+        pygame.draw.rect(surface, BLACK, badge, 1)
+        ext_label = extension[1:5].upper() if extension else "FILE"
+        ext_text = font(10, bold=True).render(ext_label, False, WHITE)
+        surface.blit(ext_text, ext_text.get_rect(center=badge.center))
+
+        label_font = font(16)
+        lines = Desktop._wrapped_label(name, label_font)
+        label_top = y + 51
+        for index, line in enumerate(lines):
+            image = label_font.render(line, False, WHITE)
+            rect = image.get_rect(center=(x, label_top + index * 19))
+            shadow = label_font.render(line, False, BLACK)
+            surface.blit(shadow, (rect.x + 1, rect.y + 1))
+            surface.blit(image, rect)
 
     def draw(
         self, surface: pygame.Surface, world: World, memory, sandbox: FileSandbox,
@@ -63,10 +236,13 @@ class Desktop:
         locked: bool, camera_state: str = "MISSING", debug_enabled: bool = False,
     ) -> None:
         surface.fill(TEAL)
+        self._blit_wallpaper(surface)
         for body in world.bodies:
+            hovered = pygame.Rect(int(body.x) - 74, int(body.y) - 42, 148, 134).collidepoint(
+                pygame.mouse.get_pos())
             self._icon(surface, body.name, int(body.x), int(body.y),
-                       selected == body.name)
-            bar_x, bar_y = int(body.x) - 13, int(body.y) + 47
+                       selected == body.name, hovered)
+            bar_x, bar_y = int(body.x) - 13, int(body.y) + 84
             pygame.draw.rect(surface, DARK, (bar_x, bar_y, 27, 4))
             pygame.draw.rect(surface, OLIVE, (bar_x, bar_y, int(27 * body.stamina), 4))
 
@@ -120,7 +296,9 @@ class Desktop:
 
         self._draw_taskbar(surface, smile_status, camera_state)
         if state in {"interrogate", "thinking", "verdict", "open"}:
-            self._draw_dialog(surface, state, selected, excuse_input, reply, now)
+            record = next((item for item in memory.records.values() if item.name == selected), None)
+            speaker = get_personality(record.personality).display_name if record else "your file"
+            self._draw_dialog(surface, state, selected, excuse_input, reply, now, speaker)
         if locked:
             if not hasattr(self, "_lock_started"):
                 self._lock_started = __import__("time").monotonic()
@@ -129,6 +307,7 @@ class Desktop:
         else:
             self._lock_started = None
             self._failure_text = None
+        self._draw_context_menu(surface)
 
     def _draw_taskbar(self, surface: pygame.Surface, smile_status: str, camera_state: str) -> None:
         rect = pygame.Rect(0, self.height - 38, self.width, 38)
@@ -149,12 +328,13 @@ class Desktop:
         time_text = font(12).render(clock, False, BLACK)
         surface.blit(time_text, (self.width - 96, self.height - 27))
 
-    def _draw_dialog(self, surface, state, selected, excuse_input, reply, now) -> None:
+    def _draw_dialog(self, surface, state, selected, excuse_input, reply, now,
+                     speaker: str = "your file") -> None:
         rect = pygame.Rect((self.width - 490) // 2, (self.height - 220) // 2, 490, 220)
         draw_window(surface, rect, {
-            "interrogate": "Folder Service: permission required",
-            "thinking": "Folder Service: checking vibes...",
-            "verdict": "Message from your file",
+            "interrogate": f"Message from {speaker}",
+            "thinking": f"Message from {speaker}",
+            "verdict": f"Message from {speaker}",
             "open": f"Notepad - {selected or 'File'}",
         }[state])
         content = pygame.Rect(rect.x + 16, rect.y + 40, rect.width - 32, rect.height - 57)

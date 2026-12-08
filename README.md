@@ -29,12 +29,15 @@ python -m skillissue95.main
 
 OpenCV tries camera indices 0–3 with the Windows DirectShow backend, reconnecting in the background when a feed is lost. MediaPipe Face Landmarker blendshapes enforce the local vibe check; the model is downloaded on first launch if needed. Camera frames remain in memory and are never saved or sent to the LLM. Missing cameras, stale frames, missing faces, and detector errors keep access locked. F1 toggles the lock only when started with `--debug`.
 
+The desktop loads `skillissue95/assets/wallpaper.jpg` by default; a `wallpaper.png` takes precedence when present. Right-click the desktop to choose Center, Tile, or Stretch. Icon chase tuning lives in `config.py` under `DIFFICULTY` (default: hard). Use `--force-personality=savvy`, `jolly`, `weepy`, or `sarcastic` to assign one profile to every file while testing.
+
 ## Controls
 
 - **Click a file** to make it explain itself; type an excuse and press **Enter**.
 - **F1** debug lock toggle (requires `--debug`) · **F2** undo last file action · **F3** toggle scanlines.
+- Right-click the desktop, then choose **Properties → Background** to switch wallpaper display mode. Launch with `--force-personality=savvy|jolly|weepy|sarcastic` to assign one profile to every file for testing.
 - **F12** show the fake crash screen and restore the sandbox.
-- **Space** skip startup calibration · **Esc** close a dialog or quit.
+- **Esc** close a dialog or quit.
 
 The System Event Log and Vibe Meter windows can be dragged by their title bars. Only `.txt` and `.md` files can be opened as text or receive notes; other sample files contain dummy placeholders.
 

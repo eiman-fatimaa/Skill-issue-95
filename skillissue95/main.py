@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import logging
 import sys
 import time
@@ -11,10 +12,11 @@ from .brain import AIBrain
 from .bus import (
     BrainThinking, BrainVerdict, CameraStatus, EventBus, LogLine, SmileUpdate,
 )
-from .config import FPS, HEIGHT, SANDBOX_PATH, TITLE, WIDTH
+from .config import DIFFICULTY_DEFAULT, FPS, HEIGHT, SANDBOX_PATH, TITLE, WIDTH
 from .llm import make_llm
 from .memory import FileMemory
 from .physics import World
+from .personalities import PERSONALITIES
 from .sandbox import FileSandbox, SandboxError
 from .ui.desktop import Desktop
 from .ui.fx import Effects
@@ -40,7 +42,11 @@ def _draw_splash(screen: pygame.Surface, elapsed: float) -> None:
 
 
 def main() -> None:
-    debug_enabled = "--debug" in sys.argv[1:]
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--force-personality", choices=tuple(PERSONALITIES))
+    args, _ = parser.parse_known_args(sys.argv[1:])
+    debug_enabled = args.debug
     pygame.init()
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
     pygame.display.set_caption(TITLE)
@@ -52,14 +58,14 @@ def main() -> None:
 
     bus = EventBus()
     sandbox = FileSandbox()
-    memory = FileMemory()
+    memory = FileMemory(force_personality=args.force_personality)
     for name in sandbox.list():
         memory.get(name, name)
     brain = AIBrain(bus, sandbox, memory, make_llm())
     vision = VisionWorker(bus)
     vision.start()
     desktop = Desktop(WIDTH, HEIGHT)
-    world = World(WIDTH, HEIGHT)
+    world = World(WIDTH, HEIGHT, difficulty=DIFFICULTY_DEFAULT)
     effects = Effects()
     audio = Audio()
     text_input = TextInput()
@@ -82,6 +88,8 @@ def main() -> None:
     llm_ready = brain.llm is not None
     desktop.log("Folder Service ready. Sandbox: sandbox_files")
     desktop.log("LLM provider connected" if llm_ready else "Offline Folder Service active")
+    if args.force_personality:
+        desktop.log(f"Debug: all files assigned to {args.force_personality}.")
 
     def sync_world() -> None:
         current_files = sandbox.list()
@@ -127,6 +135,11 @@ def main() -> None:
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     running = False
+                    continue
+                if desktop.handle_menu_event(
+                        event, world, state,
+                        locked=(state == "desktop" and not lock_override
+                                and not vision.access_granted)):
                     continue
                 if event.type == pygame.KEYDOWN:
                     if event.key == pygame.K_F12:
@@ -225,6 +238,8 @@ def main() -> None:
                                 selected = record.name
                                 selected_key = body.key
                                 text_input = TextInput()
+                                personality = PERSONALITIES[record.personality]
+                                desktop.log(f"{personality.display_name} assigned to {record.name}.")
                                 state = "interrogate"
                                 audio.play("ding")
             lock_active = not lock_override and not vision.access_granted
