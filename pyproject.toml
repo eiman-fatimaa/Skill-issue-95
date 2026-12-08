@@ -13,6 +13,7 @@ dependencies = [
     "opencv-python>=4.8",
     "mediapipe>=0.10.14",
     "requests>=2.31",
+    "python-dotenv>=1.0",
 ]
 
 [project.optional-dependencies]
