@@ -138,6 +138,10 @@ def main() -> None:
                     running = False
                     continue
                 if desktop.handle_vibe_dialog_event(event, now_time):
+                    if desktop.bypass_requested:
+                        desktop.bypass_requested = False
+                        lock_override = True
+                        desktop.log("Vibe lock bypassed; continuing to desktop.")
                     continue
                 if desktop.handle_menu_event(
                         event, world, state,
@@ -215,11 +219,6 @@ def main() -> None:
                         selected_key = None
                         continue
                 if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                    if (state == "desktop" and not vision.access_granted
-                            and desktop.lock_continue_rect().collidepoint(event.pos)):
-                        lock_override = True
-                        desktop.log("Vibe lock bypassed; continuing to desktop.")
-                        continue
                     if state == "about":
                         state = "desktop"
                         continue
