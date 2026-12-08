@@ -1,0 +1,384 @@
+from __future__ import annotations
+
+import logging
+import sys
+import time
+
+import pygame
+
+from .audio import Audio
+from .brain import AIBrain
+from .bus import (
+    BrainThinking, BrainVerdict, CameraStatus, EventBus, LogLine, SmileUpdate,
+)
+from .config import FPS, HEIGHT, SANDBOX_PATH, TITLE, WIDTH
+from .llm import make_llm
+from .memory import FileMemory
+from .physics import World
+from .sandbox import FileSandbox, SandboxError
+from .ui.desktop import Desktop
+from .ui.fx import Effects
+from .ui.theme import BLACK, FACE, MAROON, NAVY, OLIVE, TEAL, WHITE, draw_window, font
+from .ui.widgets import TextInput
+from .vision import VisionWorker
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger(__name__)
+
+
+def _draw_splash(screen: pygame.Surface, elapsed: float) -> None:
+    screen.fill(TEAL)
+    title = font(38, bold=True).render("Skill Issue 95", False, WHITE)
+    screen.blit(title, title.get_rect(center=(WIDTH // 2, HEIGHT // 2 - 45)))
+    bar = pygame.Rect(WIDTH // 2 - 130, HEIGHT // 2 + 15, 260, 22)
+    pygame.draw.rect(screen, FACE, bar)
+    pygame.draw.rect(screen, BLACK, bar, 2)
+    pygame.draw.rect(screen, NAVY, (bar.x + 3, bar.y + 3,
+                                   int((bar.width - 6) * min(1.0, elapsed / 2)), bar.height - 6))
+    screen.blit(font(14).render("Starting Folder Service...", False, WHITE),
+                (bar.x, bar.bottom + 14))
+
+
+def _draw_calibration(screen: pygame.Surface, elapsed: float) -> None:
+    rect = pygame.Rect(WIDTH // 2 - 250, HEIGHT // 2 - 92, 500, 184)
+    draw_window(screen, rect, "Vibe calibration")
+    phase = "Hold a neutral face..." if elapsed < 3 else "Now, show a genuine smile."
+    screen.blit(font(18).render("The Folder Service is learning your face.", False, BLACK),
+                (rect.x + 24, rect.y + 58))
+    screen.blit(font(18, bold=True).render(phase, False, BLACK),
+                (rect.x + 24, rect.y + 90))
+    screen.blit(font(13).render("SPACE: skip calibration", False, BLACK),
+                (rect.x + 24, rect.y + 137))
+
+
+def main() -> None:
+    pygame.init()
+    screen = pygame.display.set_mode((WIDTH, HEIGHT))
+    pygame.display.set_caption(TITLE)
+    clock = pygame.time.Clock()
+    try:
+        pygame.scrap.init()
+    except pygame.error:
+        pass
+
+    bus = EventBus()
+    sandbox = FileSandbox()
+    memory = FileMemory()
+    for name in sandbox.list():
+        memory.get(name, name)
+    brain = AIBrain(bus, sandbox, memory, make_llm())
+    vision = VisionWorker(bus)
+    vision.start()
+    desktop = Desktop(WIDTH, HEIGHT)
+    world = World(WIDTH, HEIGHT)
+    effects = Effects()
+    audio = Audio()
+    text_input = TextInput()
+    scanlines = False
+    lock_override = False
+    camera_message = "Checking camera..."
+    smile_status, smile_score = "NONE", 0.0
+    state = "boot"
+    selected: str | None = None
+    selected_key: str | None = None
+    reply = ""
+    started = time.monotonic()
+    calibration_started = 0.0
+    bsod_started = 0.0
+    last_warning = False
+    ignore_brain_results = False
+    start_menu = False
+    last_frame = started
+    running = True
+    llm_ready = brain.llm is not None
+    desktop.log("Folder Service ready. Sandbox: sandbox_files")
+    desktop.log("LLM provider connected" if llm_ready else "Offline Folder Service active")
+
+    def sync_world() -> None:
+        current_files = sandbox.list()
+        known_names = {record.name for record in memory.records.values()}
+        for name in current_files:
+            if name not in known_names:
+                memory.get(name, name)
+        pairs = []
+        personalities = {}
+        for record in memory.records.values():
+            record.hidden = record.name not in current_files
+            if not record.hidden:
+                pairs.append((record.original_name, record.name))
+                personalities[record.original_name] = record.personality
+        world.replace(pairs, personalities=personalities)
+        world.mood = memory.mood.value
+
+    sync_world()
+
+    try:
+        while running:
+            now_time = time.monotonic()
+            dt = min(now_time - last_frame, 0.1)
+            last_frame = now_time
+            now_ticks = pygame.time.get_ticks()
+            mouse = pygame.mouse.get_pos()
+
+            if state == "boot" and now_time - started >= 2.0:
+                state = "calibrate"
+                calibration_started = now_time
+                vision.set_calibration_phase("neutral")
+
+            if state == "calibrate":
+                calibration_elapsed = now_time - calibration_started
+                if calibration_elapsed >= 3.0:
+                    vision.set_calibration_phase("smile")
+                if calibration_elapsed >= 6.0:
+                    vision.finish_calibration()
+                    state = "desktop"
+            if state == "bsod" and now_time - bsod_started >= 1.6:
+                sandbox.reset()
+                memory.reset()
+                for name in sandbox.list():
+                    memory.get(name, name)
+                state = "desktop"
+                selected = None
+                selected_key = None
+                reply = ""
+                ignore_brain_results = True
+                sync_world()
+                desktop.log("System restored from pristine sandbox backup")
+
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    running = False
+                    continue
+                if event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_F12:
+                        brain.cancel_pending()
+                        ignore_brain_results = True
+                        state, bsod_started = "bsod", time.monotonic()
+                        audio.play("glitch")
+                        continue
+                    if event.key == pygame.K_F1:
+                        lock_override = not lock_override
+                        desktop.log(f"Vibe lock {'bypassed' if lock_override else 'enabled'}")
+                        continue
+                    if event.key == pygame.K_F2:
+                        if brain.busy:
+                            brain.cancel_pending()
+                            ignore_brain_results = True
+                        try:
+                            action = sandbox.undo_last()
+                        except SandboxError as error:
+                            action = None
+                            desktop.log(f"Undo failed: {error}", "error")
+                        if action:
+                            if action.kind == "rename":
+                                for record in memory.records.values():
+                                    if record.name == action.inverse["src"]:
+                                        record.name = action.inverse["dst"]
+                            elif action.kind in {"hide", "restore"}:
+                                for record in memory.records.values():
+                                    if record.name == action.args["name"]:
+                                        record.hidden = action.kind == "restore"
+                            desktop.log(f"Undo: {action.kind}")
+                            audio.play("ding")
+                            sync_world()
+                        else:
+                            desktop.log("Undo log is empty")
+                        continue
+                    if event.key == pygame.K_F3:
+                        scanlines = not scanlines
+                        continue
+                    if event.key == pygame.K_ESCAPE:
+                        if state in {"interrogate", "thinking", "verdict", "open", "about"}:
+                            if state == "thinking":
+                                brain.cancel_pending()
+                                ignore_brain_results = True
+                            state = "desktop"
+                            selected = None
+                            selected_key = None
+                            start_menu = False
+                        else:
+                            running = False
+                        continue
+                    if state == "calibrate" and event.key == pygame.K_SPACE:
+                        vision.finish_calibration()
+                        state = "desktop"
+                        continue
+                    if state == "interrogate":
+                        if event.key == pygame.K_RETURN:
+                            if selected and text_input.text.strip():
+                                if brain.submit(selected, text_input.text.strip(),
+                                                smile_status, smile_score):
+                                    desktop.log(f"> excuse for {selected}: {text_input.text.strip()[:50]}")
+                                    state = "thinking"
+                                    audio.play("ding")
+                                else:
+                                    desktop.log("Folder Service is busy; please try again shortly.",
+                                                "warning")
+                            continue
+                        text_input.handle_event(event)
+                        continue
+                    if state in {"verdict", "open", "about"} and event.key in {
+                            pygame.K_RETURN, pygame.K_SPACE}:
+                        state = "desktop"
+                        selected = None
+                        selected_key = None
+                        continue
+                if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    if state == "about":
+                        state = "desktop"
+                        continue
+                    if start_menu and not pygame.Rect(4, HEIGHT - 220, 205, 180).collidepoint(event.pos):
+                        start_menu = False
+                    if pygame.Rect(5, HEIGHT - 33, 72, 28).collidepoint(event.pos):
+                        start_menu = not start_menu
+                        continue
+                    if start_menu and pygame.Rect(14, HEIGHT - 124, 184, 32).collidepoint(event.pos):
+                        state = "about"
+                        start_menu = False
+                        continue
+                if desktop.handle_window_event(event):
+                    continue
+                if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    if state == "desktop" and not start_menu and not (vision.available and not lock_override and smile_status == "NONE"):
+                        if desktop.log_window.rect.collidepoint(event.pos) or desktop.vibe_window.rect.collidepoint(event.pos):
+                            continue
+                        body = world.body_at(*event.pos)
+                        if body:
+                            record = memory.records.get(body.key)
+                            if record:
+                                selected = record.name
+                                selected_key = body.key
+                                text_input = TextInput()
+                                state = "interrogate"
+                                audio.play("ding")
+            if vision.available and not lock_override:
+                lock_active = smile_status == "NONE"
+            else:
+                lock_active = False
+            locked = state == "desktop" and lock_active
+
+            for event in bus.drain():
+                if isinstance(event, CameraStatus):
+                    camera_message = event.message
+                    desktop.log(event.message)
+                elif isinstance(event, SmileUpdate):
+                    smile_status, smile_score = event.status, event.score
+                elif isinstance(event, BrainThinking):
+                    if not ignore_brain_results:
+                        state = "thinking"
+                elif isinstance(event, BrainVerdict):
+                    if not ignore_brain_results:
+                        target = memory.records.get(selected_key) if selected_key else None
+                        body = next((item for item in world.bodies
+                                     if item.key == selected_key), None)
+                        impact = (body.x, body.y) if body else None
+                        reply = event.reply
+                        if event.actions:
+                            reply += "  (" + "; ".join(event.actions) + ")"
+                        state = "open" if event.unlock else "verdict"
+                        effects.trigger_shake(7 if not event.unlock else 2)
+                        audio.play("success" if event.unlock else "error")
+                        desktop.log(("< " if event.unlock else "! ") + event.reply)
+                        sync_world()
+                        if event.actions and impact:
+                            color = {
+                                "savvy": NAVY, "jolly": OLIVE, "weepy": NAVY,
+                                "sarcastic": MAROON,
+                            }.get(target.personality if target else "", WHITE)
+                            effects.burst(*impact, color=color)
+                        if impact:
+                            nearby = sorted(
+                                (item for item in world.bodies
+                                 if item.key != selected_key
+                                 and (item.x - impact[0]) ** 2 + (item.y - impact[1]) ** 2 < 230 ** 2),
+                                key=lambda item: (item.x - impact[0]) ** 2 + (item.y - impact[1]) ** 2,
+                            )
+                            if nearby:
+                                heckles = {
+                                    "savvy": "I saw that coming.",
+                                    "jolly": "Great effort, everybody!",
+                                    "weepy": "I hope they remember to say sorry.",
+                                    "sarcastic": "Truly a historic interaction.",
+                                }
+                                witness = memory.records.get(nearby[0].key)
+                                if witness:
+                                    desktop.log(
+                                        f"{witness.personality.title()}: "
+                                        f"{heckles[witness.personality]}"
+                                    )
+                        if event.unlock:
+                            try:
+                                reply = sandbox.read_text(event.file)
+                            except (SandboxError, OSError):
+                                pass
+                elif isinstance(event, LogLine):
+                    desktop.log(event.text, event.kind)
+
+            if ignore_brain_results and not brain.busy:
+                ignore_brain_results = False
+
+            if memory.mood.value >= 1.0 and state != "bsod":
+                brain.cancel_pending()
+                ignore_brain_results = True
+                state, bsod_started = "bsod", time.monotonic()
+            if memory.mood.value > 0.8 and not last_warning:
+                desktop.log("FINAL WARNING: the Folder Service has had enough.", "warning")
+                last_warning = True
+            elif memory.mood.value < 0.7:
+                last_warning = False
+            world.mood = memory.mood.value
+            world.update(dt, mouse, frozen=state != "desktop")
+            effects.update(dt)
+
+            if state == "boot":
+                _draw_splash(screen, now_time - started)
+            elif state == "calibrate":
+                screen.fill(TEAL)
+                _draw_calibration(screen, now_time - calibration_started)
+            elif state == "bsod":
+                effects.draw_bsod(screen, now_time - bsod_started)
+            else:
+                desktop.draw(
+                    screen, world, memory, sandbox, vision, state, selected, smile_status,
+                    smile_score, text_input, reply, camera_message, now_ticks, locked,
+                )
+                if start_menu:
+                    menu = pygame.Rect(4, HEIGHT - 220, 205, 180)
+                    pygame.draw.rect(screen, FACE, menu)
+                    from .ui.theme import draw_bevel
+                    draw_bevel(screen, menu)
+                    pygame.draw.rect(screen, NAVY, (menu.x + 6, menu.y + 6, 34, menu.height - 12))
+                    screen.blit(font(15, bold=True).render("Skill Issue 95", False, WHITE),
+                                (menu.x + 49, menu.y + 14))
+                    screen.blit(font(14).render("About Skill Issue 95", False, BLACK),
+                                (menu.x + 48, menu.y + 101))
+                if state == "about":
+                    about = pygame.Rect(290, 260, 445, 190)
+                    draw_window(screen, about, "About Skill Issue 95")
+                    about_lines = [
+                        "Skill Issue 95, Version 4.10.1998.",
+                        "Copyright (c) Nobody.",
+                        "This product is licensed to: You, apparently.",
+                    ]
+                    for index, line in enumerate(about_lines):
+                        screen.blit(font(15).render(line, False, BLACK),
+                                    (about.x + 24, about.y + 52 + index * 27))
+                    screen.blit(font(12).render("ENTER / ESC to close", False, BLACK),
+                                (about.x + 24, about.bottom - 30))
+                effects.draw(screen, scanlines)
+
+            offset = effects.offset()
+            if offset != (0, 0) and state not in {"boot", "calibrate", "bsod"}:
+                frame = screen.copy()
+                screen.fill(TEAL)
+                screen.blit(frame, offset)
+            pygame.display.flip()
+            clock.tick(FPS)
+    finally:
+        brain.cancel_pending()
+        vision.stop()
+        pygame.quit()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,2 +1,45 @@
 # Skill Issue 95
-A fake retro desktop whose files run from your cursor, refuse to open unless you smile (and mean it), and gaslight you through an LLM that takes real actions on real files in a sandbox.
+
+A Win98-inspired desktop game where files flee your cursor, demand a convincing excuse, and occasionally take petty actions inside a dedicated folder.
+
+## Run
+
+Requires Python 3.10 or later. From the repository directory:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e ".[test]"
+python -m skillissue95.main
+```
+
+The first launch creates `sandbox_files/` with dummy files and a pristine `sandbox_backup/`. Game operations are confined to `sandbox_files/`; no other user files are opened or changed. F12 restores the dummy files from the backup.
+
+## Optional LLM
+
+The app is playable without credentials and uses its deterministic offline Folder Service by default. To enable an OpenAI-compatible provider, set `LLM_PROVIDER` to `groq`, `gemini`, or `openai`, then set `LLM_API_KEY`. `LLM_MODEL` can override the provider's default model. Keys are read from the environment, never displayed or logged. Network errors and timeouts fall back to offline replies.
+
+```powershell
+$env:LLM_PROVIDER = "groq"
+$env:LLM_API_KEY = "your-key"
+python -m skillissue95.main
+```
+
+## Camera and privacy
+
+OpenCV tries the default webcam (`CAMERA_INDEX` can select another camera). Haar face, smile, and eye classifiers provide a local-only approximation of smile quality; this build does not download a face model. Camera frames remain in memory and are never saved or sent to the LLM. If the camera is absent or unavailable, the smile lock is disabled and the game remains playable. F1 toggles the lock for debugging.
+
+## Controls
+
+- **Click a file** to make it explain itself; type an excuse and press **Enter**.
+- **F1** toggle smile lock · **F2** undo last file action · **F3** toggle scanlines.
+- **F12** show the fake crash screen and restore the sandbox.
+- **Space** skip startup calibration · **Esc** close a dialog or quit.
+
+The System Event Log and Vibe Meter windows can be dragged by their title bars. Only `.txt` and `.md` files can be opened as text or receive notes; other sample files contain dummy placeholders.
+
+## Tests
+
+```powershell
+python -m pytest
+```
