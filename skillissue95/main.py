@@ -16,7 +16,7 @@ from .config import DIFFICULTY_DEFAULT, FPS, HEIGHT, SANDBOX_PATH, TITLE, WIDTH
 from .llm import make_llm
 from .memory import FileMemory
 from .physics import World
-from .personalities import PERSONALITIES
+from .personalities import PERSONALITIES, get_personality
 from .sandbox import FileSandbox, SandboxError
 from .ui.desktop import Desktop
 from .ui.fx import Effects
@@ -149,9 +149,8 @@ def main() -> None:
                         audio.play("glitch")
                         continue
                     if event.key == pygame.K_F1:
-                        if debug_enabled:
-                            lock_override = not lock_override
-                            desktop.log(f"Vibe lock {'bypassed' if lock_override else 'enabled'}")
+                        lock_override = not lock_override
+                        desktop.log(f"Vibe lock {'bypassed' if lock_override else 'enabled'}")
                         continue
                     if event.key == pygame.K_F2:
                         if brain.busy:
@@ -213,6 +212,11 @@ def main() -> None:
                         selected_key = None
                         continue
                 if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    if (state == "desktop" and not vision.access_granted
+                            and desktop.lock_continue_rect().collidepoint(event.pos)):
+                        lock_override = True
+                        desktop.log("Vibe lock bypassed; continuing to desktop.")
+                        continue
                     if state == "about":
                         state = "desktop"
                         continue
@@ -229,7 +233,7 @@ def main() -> None:
                     continue
                 if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     if state == "desktop" and not start_menu and not (not lock_override and not vision.access_granted):
-                        if desktop.log_window.rect.collidepoint(event.pos) or desktop.vibe_window.rect.collidepoint(event.pos):
+                        if desktop.vibe_window.rect.collidepoint(event.pos):
                             continue
                         body = world.body_at(*event.pos)
                         if body:
@@ -237,6 +241,8 @@ def main() -> None:
                             if record:
                                 selected = record.name
                                 selected_key = body.key
+                                persona = get_personality(record.personality)
+                                reply = f"{persona.display_name}: {persona.opening_questions[0]}"
                                 text_input = TextInput()
                                 personality = PERSONALITIES[record.personality]
                                 desktop.log(f"{personality.display_name} assigned to {record.name}.")
@@ -264,7 +270,16 @@ def main() -> None:
                         reply = event.reply
                         if event.actions:
                             reply += "  (" + "; ".join(event.actions) + ")"
-                        state = "open" if event.unlock else "verdict"
+                        if event.unlock:
+                            state = "open"
+                        else:
+                            persona = get_personality(target.personality if target else "sarcastic")
+                            attempt = target.attempts if target else 1
+                            taunt = persona.ragebait_lines[(attempt - 1) % len(persona.ragebait_lines)]
+                            question = persona.opening_questions[attempt % len(persona.opening_questions)]
+                            reply = f"{persona.display_name}: {taunt} {question}"
+                            text_input = TextInput()
+                            state = "interrogate"
                         effects.trigger_shake(7 if not event.unlock else 2)
                         audio.play("success" if event.unlock else "error")
                         desktop.log(("< " if event.unlock else "! ") + event.reply)

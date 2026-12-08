@@ -27,6 +27,17 @@ class GlobalMood:
 
 
 def personality_for(name: str, seed: int = 0) -> str:
+    sample_personalities = {
+        "vacation_photo.png": "showoff",
+        "backup_archive.zip": "hoarder",
+        "meeting_minutes.pdf": "napper",
+        "project_readme.md": "copycat",
+        "important_notes.txt": "drama_queen",
+        "taxes_2026.xlsx": "know_it_all",
+    }
+    sample_personality = sample_personalities.get(Path(name).name.casefold())
+    if sample_personality:
+        return sample_personality
     extension = Path(name).suffix.lower()
     by_extension = {
         ".xlsx": "savvy", ".csv": "savvy",

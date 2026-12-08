@@ -12,6 +12,15 @@ class Personality:
     unlock_threshold: float
     tool_bias: dict[str, float]
     offline_lines: dict[str, tuple[str, ...]]
+    opening_questions: tuple[str, ...] = ("What do you need this file for?",)
+    ragebait_lines: tuple[str, ...] = ("Nice try, pal. Give me one more detail.",)
+
+
+COMMON = {
+    "refuse": ("Nice try. The file remains emotionally unavailable.",),
+    "unlock": ("Fine. You may proceed. This is not a pattern.",),
+    "fake": ("Your mouth is smiling. Your eyes have filed a complaint.",),
+}
 
 
 PERSONALITIES = {
@@ -118,6 +127,78 @@ PERSONALITIES = {
             "Still checking. Try to contain your excitement.", "The decision desk requests patience.",
             "I have not finished being unconvinced.", "Another moment. Try not to make it weird.",
         )},
+    ),
+    "showoff": Personality(
+        "showoff", "The Showoff",
+        "A boastful cartoon showoff: dramatic, fast-talking, and cheeky. Use playful slang and harmless wisecracks; never threaten or get cruel.",
+        {"sincerity": 0.15, "specificity": 0.35, "kindness": 0.05, "humor": 0.4,
+         "contradiction": -0.3},
+        0.55, {"rename_file": 1.5, "swap_files": 1.0},
+        {**COMMON, "refuse": ("That excuse needs a bigger entrance, pal.",),
+         "unlock": ("All right, that was a pretty good performance. Go on!",)},
+        opening_questions=("What's the big dramatic reason you need this file?",
+                           "What's your grand plan once I open?"),
+        ragebait_lines=("That excuse came in confident and left wearing a tiny helmet, pal.",),
+    ),
+    "hoarder": Personality(
+        "hoarder", "The Hoarder",
+        "A possessive but harmless collector who guards its spot and grumbles in playful slang.",
+        {"sincerity": 0.25, "specificity": 0.35, "kindness": 0.15, "humor": 0.15,
+         "contradiction": -0.45},
+        0.58, {"hide_file": 1.4, "leave_note": 1.2},
+        {**COMMON, "refuse": ("I am keeping this right where I can see it.",),
+         "unlock": ("Fine, take a peek. I am keeping the backup, though.",)},
+        opening_questions=("What will you do with me, and why can't I stay here?",
+                           "Which other file depends on me? Make your case."),
+        ragebait_lines=("I’ve seen a junk drawer make a stronger case, chief. Try again.",),
+    ),
+    "napper": Personality(
+        "napper", "The Napper",
+        "Sleepy, slow, and lazily funny. Keep responses short, drowsy, and gently teasing.",
+        {"sincerity": 0.35, "specificity": 0.2, "kindness": 0.3, "humor": 0.15,
+         "contradiction": -0.25},
+        0.38, {"leave_note": 1.0, "set_mood": 0.4},
+        {**COMMON, "refuse": ("Mmm... not convinced. Add a detail?",),
+         "unlock": ("Okay, okay. You made a decent point. Zzz...",)},
+        opening_questions=("Why can't this wait until after my nap?",
+                           "Give me one detail before I drift off again."),
+        ragebait_lines=("Mmm, wake me when that excuse has a detail, pal.",),
+    ),
+    "copycat": Personality(
+        "copycat", "The Copycat",
+        "Mimics the user's wording and other files, then adds a cheeky original jab. Never be cruel.",
+        {"sincerity": 0.2, "specificity": 0.35, "kindness": 0.1, "humor": 0.3,
+         "contradiction": -0.3},
+        0.52, {"swap_files": 1.2, "leave_note": 1.0},
+        {**COMMON, "refuse": ("I tried repeating that excuse. It still needs a detail.",),
+         "unlock": ("I would say the same thing, but you got there first. Open it!",)},
+        opening_questions=("Which file or task does this connect to?",
+                           "Tell me one detail the other files don't already know."),
+        ragebait_lines=("I copied your excuse. Even the echo asked for more details, pal.",),
+    ),
+    "drama_queen": Personality(
+        "drama_queen", "The Drama Queen",
+        "A theatrical, high-energy melodramatic file. Use harmless dramatic slang and playful exaggeration.",
+        {"sincerity": 0.15, "specificity": 0.25, "kindness": 0.15, "humor": 0.45,
+         "contradiction": -0.3},
+        0.52, {"rename_file": 1.2, "set_mood": 0.8},
+        {**COMMON, "refuse": ("The suspense! The missing details! I cannot open on this!",),
+         "unlock": ("At last! The plot thickens. You may proceed!",)},
+        opening_questions=("What is at stake if I stay closed? Make it convincing!",
+                           "And what happens next in this grand tale?"),
+        ragebait_lines=("The drama! The suspense! The missing detail! One more take, pal!",),
+    ),
+    "know_it_all": Personality(
+        "know_it_all", "The Know-It-All",
+        "A smug trivia expert who predicts what comes next and asks for concrete specifics. Keep the teasing playful.",
+        {"sincerity": 0.25, "specificity": 0.55, "kindness": 0.05, "humor": 0.2,
+         "contradiction": -0.55},
+        0.68, {"swap_files": 1.5, "rename_file": 1.2},
+        {**COMMON, "refuse": ("As predicted: not enough evidence.",),
+         "unlock": ("Correct, specific, and annoyingly persuasive. Proceed.",)},
+        opening_questions=("Give me one concrete detail that proves you need me.",
+                           "I predicted that answer. What fact did you leave out?"),
+        ragebait_lines=("I predicted that answer. Add a detail and surprise me, genius.",),
     ),
 }
 

@@ -18,8 +18,7 @@ from .widgets import TextInput, Window
 class Desktop:
     def __init__(self, width: int, height: int) -> None:
         self.width, self.height = width, height
-        self.log_window = Window(pygame.Rect(width - 342, 72, 326, 295), "System Event Log")
-        self.vibe_window = Window(pygame.Rect(width - 342, 380, 326, 226), "Vibe Meter")
+        self.vibe_window = Window(pygame.Rect(width - 342, 72, 326, 226), "Vibe Meter")
         self.logs: list[tuple[str, str]] = []
         self.wallpaper_source: pygame.Surface | None = None
         self.background_mode = "Stretch"
@@ -75,20 +74,7 @@ class Desktop:
     def _blit_wallpaper(self, surface: pygame.Surface) -> None:
         if self.wallpaper_cache is None:
             return
-        viewport = pygame.Rect(0, 0, self.width, self.height - 38)
-        panel = self.log_window.rect.clip(viewport)
-        if panel.width == 0 or panel.height == 0:
-            surface.blit(self.wallpaper_cache, (0, 0))
-            return
-        regions = (
-            pygame.Rect(0, 0, self.width, panel.top),
-            pygame.Rect(0, panel.bottom, self.width, viewport.bottom - panel.bottom),
-            pygame.Rect(0, panel.top, panel.left, panel.height),
-            pygame.Rect(panel.right, panel.top, viewport.right - panel.right, panel.height),
-        )
-        for area in regions:
-            if area.width > 0 and area.height > 0:
-                surface.blit(self.wallpaper_cache, area.topleft, area)
+        surface.blit(self.wallpaper_cache, (0, 0))
 
     def handle_menu_event(self, event: pygame.event.Event, world: World,
                           state: str, locked: bool = False) -> bool:
@@ -99,8 +85,7 @@ class Desktop:
             return False
         if event.button == 3 and state == "desktop" and not locked:
             pos = event.pos
-            if (self.log_window.rect.collidepoint(pos) or self.vibe_window.rect.collidepoint(pos)
-                    or world.body_at(*pos)):
+            if self.vibe_window.rect.collidepoint(pos) or world.body_at(*pos):
                 return False
             x = min(pos[0], self.width - 160 - 172 - 164)
             y = min(pos[1], self.height - 38 - 84)
@@ -156,7 +141,11 @@ class Desktop:
         self.logs[:] = self.logs[-80:]
 
     def handle_window_event(self, event: pygame.event.Event) -> bool:
-        return self.log_window.handle_event(event) or self.vibe_window.handle_event(event)
+        return self.vibe_window.handle_event(event)
+
+    def lock_continue_rect(self) -> pygame.Rect:
+        rect = pygame.Rect((self.width - 370) // 2, (self.height - 170) // 2, 370, 170)
+        return pygame.Rect(rect.centerx - 60, rect.y + 119, 120, 30)
 
     @staticmethod
     def _wrapped_label(name: str, face: pygame.font.Font, width: int = 136) -> list[str]:
@@ -246,17 +235,6 @@ class Desktop:
             pygame.draw.rect(surface, DARK, (bar_x, bar_y, 27, 4))
             pygame.draw.rect(surface, OLIVE, (bar_x, bar_y, int(27 * body.stamina), 4))
 
-        self.log_window.draw(surface)
-        log_area = pygame.Rect(self.log_window.rect.x + 10, self.log_window.rect.y + 32,
-                               self.log_window.rect.width - 20, self.log_window.rect.height - 44)
-        pygame.draw.rect(surface, WHITE, log_area)
-        draw_bevel(surface, log_area, raised=False)
-        visible = self.logs[-12:]
-        for index, (stamp, text) in enumerate(visible):
-            prefix = "> " if "excuse" in text.lower() else "! " if "action" in text.lower() else "  "
-            line = font(11, mono=True).render(f"{stamp} {prefix}{text}"[:43], False, BLACK)
-            surface.blit(line, (log_area.x + 5, log_area.y + 4 + index * 18))
-
         self.vibe_window.draw(surface)
         status_color = OLIVE if smile_status == "GENUINE" else MAROON if smile_status == "FAKE" else DARK
         pygame.draw.rect(surface, WHITE, (self.vibe_window.rect.x + 10,
@@ -280,17 +258,21 @@ class Desktop:
                                                 self.vibe_window.rect.y + 49,
                                                 int(143 * max(0.0, min(1.0, smile_score))), 13))
         labels = [
-            f"Vibe: {smile_status}",
-            f"Vibe: {smile_score:.2f}",
-            f"Mood: {memory.mood.value:+.2f}",
-            f"Camera: {camera_state}",
+            f"VIBE   {smile_status}",
+            f"SMILE  {smile_score:.2f}",
+            f"MOOD   {memory.mood.value:+.2f}",
         ]
-        if debug_enabled:
-            labels.append("F1: debug lock toggle")
         for index, label in enumerate(labels):
-            image = font(12).render(label, False, BLACK)
+            image = font(14, bold=True).render(label, False, BLACK)
             surface.blit(image, (self.vibe_window.rect.x + 153,
-                                 self.vibe_window.rect.y + 73 + index * 20))
+                                 self.vibe_window.rect.y + 77 + index * 25))
+        camera_label = font(10).render(f"Camera: {camera_state}", False, BLACK)
+        surface.blit(camera_label, (self.vibe_window.rect.x + 153,
+                                    self.vibe_window.rect.y + 153))
+        if debug_enabled:
+            hint = font(10).render("F1: debug lock toggle", False, BLACK)
+            surface.blit(hint, (self.vibe_window.rect.x + 153,
+                                self.vibe_window.rect.y + 168))
         cam = font(10).render(camera_message[:48], False, BLACK)
         surface.blit(cam, (self.vibe_window.rect.x + 12, self.vibe_window.rect.bottom - 21))
 
@@ -330,7 +312,9 @@ class Desktop:
 
     def _draw_dialog(self, surface, state, selected, excuse_input, reply, now,
                      speaker: str = "your file") -> None:
-        rect = pygame.Rect((self.width - 490) // 2, (self.height - 220) // 2, 490, 220)
+        dialog_height = 240 if state == "interrogate" else 220
+        rect = pygame.Rect((self.width - 490) // 2,
+                           (self.height - dialog_height) // 2, 490, dialog_height)
         draw_window(surface, rect, {
             "interrogate": f"Message from {speaker}",
             "thinking": f"Message from {speaker}",
@@ -341,10 +325,24 @@ class Desktop:
         pygame.draw.rect(surface, WHITE, content)
         draw_bevel(surface, content, raised=False)
         if state == "interrogate":
-            lines = ["This file is not convinced you need it.", "Explain yourself (300 chars max):"]
-            for index, text in enumerate(lines):
-                surface.blit(font(15).render(text, False, BLACK), (content.x + 12, content.y + 13 + index * 25))
-            excuse_input.draw(surface, pygame.Rect(content.x + 12, content.y + 74,
+            surface.blit(font(15).render("Answer the file's question to unlock it:", False, BLACK),
+                         (content.x + 12, content.y + 10))
+            question_width = content.width - 24
+            question_lines = 1
+            current = ""
+            for word in str(reply).split():
+                candidate = f"{current} {word}".strip()
+                if font(14).size(candidate)[0] > question_width and current:
+                    question_lines += 1
+                    current = word
+                else:
+                    current = candidate
+            self._draw_wrapped(surface, reply, content.x + 12, content.y + 34,
+                               question_width, font_size=14)
+            prompt_y = content.y + 36 + question_lines * 18
+            surface.blit(font(14).render("Your answer (300 chars max):", False, BLACK),
+                         (content.x + 12, prompt_y))
+            excuse_input.draw(surface, pygame.Rect(content.x + 12, prompt_y + 22,
                                                     content.width - 24, 32), now)
             surface.blit(font(12).render("ENTER: submit    ESC: cancel", False, BLACK),
                          (content.x + 12, content.bottom - 25))
@@ -363,19 +361,19 @@ class Desktop:
                          (content.x + 12, content.bottom - 25))
 
     @staticmethod
-    def _draw_wrapped(surface, text, x, y, width) -> None:
+    def _draw_wrapped(surface, text, x, y, width, font_size: int = 15) -> None:
         current = ""
-        line_height = 20
+        line_height = font_size + 5
         for word in str(text).split():
             candidate = f"{current} {word}".strip()
-            if font(15).size(candidate)[0] > width and current:
-                surface.blit(font(15).render(current, False, BLACK), (x, y))
+            if font(font_size).size(candidate)[0] > width and current:
+                surface.blit(font(font_size).render(current, False, BLACK), (x, y))
                 y += line_height
                 current = word
             else:
                 current = candidate
         if current:
-            surface.blit(font(15).render(current, False, BLACK), (x, y))
+            surface.blit(font(font_size).render(current, False, BLACK), (x, y))
 
     def _draw_lock(self, surface, camera_state: str, camera_message: str) -> None:
         surface.blit(self.lock_dither, (0, 0))
@@ -408,6 +406,7 @@ class Desktop:
         draw_bevel(surface, bar, raised=False)
         amount = min(1.0, elapsed / 1.2)
         pygame.draw.rect(surface, NAVY, (bar.x + 2, bar.y + 2, int((bar.width - 4) * amount), bar.height - 4))
-        button = pygame.Rect(rect.centerx - 32, rect.y + 119, 64, 26)
+        button = self.lock_continue_rect()
         pygame.draw.rect(surface, FACE, button); draw_bevel(surface, button)
-        surface.blit(font(13).render("OK", False, BLACK), (button.x + 22, button.y + 5))
+        label = font(12).render("Continue Anyway", False, BLACK)
+        surface.blit(label, label.get_rect(center=button.center))
