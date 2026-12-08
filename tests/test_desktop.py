@@ -31,4 +31,21 @@ def test_wallpaper_is_cached_and_desktop_menu_changes_mode() -> None:
     assert desktop.wallpaper_cache.get_size() == (1024, 682)
     desktop.set_background_mode("Center")
     assert desktop.background_mode == "Center"
+
+    desktop.start_checking(10.0)
+    desktop.update_vibe_dialog(11.21, False)
+    assert desktop.vibe_dialog_state == "failed"
+    ok_rect = desktop._vibe_dialog_ok_rect()
+    event = pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=ok_rect.center)
+    assert desktop.handle_vibe_dialog_event(event, 11.3)
+    assert desktop.vibe_dialog_state == "checking"
+    assert desktop.check_started == 11.3
+    desktop.update_vibe_dialog(11.4, True)
+    assert desktop.vibe_dialog_state == "unlocked"
+
+    desktop.start_checking(20.0)
+    desktop.update_vibe_dialog(21.21, False)
+    desktop.update_vibe_dialog(24.22, False)
+    assert desktop.vibe_dialog_state == "checking"
+    assert desktop.check_started == 24.22
     pygame.display.quit()

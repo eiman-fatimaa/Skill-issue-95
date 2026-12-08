@@ -17,46 +17,50 @@ MODEL_PATH = Path(os.getenv("LOCALAPPDATA", Path.home())) / "SkillIssue95" / "fa
 
 
 class GenuineVibeGate:
-    """Fail-closed time gate for blendshape conditions and fresh camera frames."""
+    """Continuous, frame-by-frame gate. Every bad sample resets qualification."""
     def __init__(self, mouth: float = T_MOUTH, eyes: float = T_EYES,
-                 sustain: float = 0.8, hold: float = 1.0, cooldown: float = 0.5) -> None:
+                 sustain: float = 0.8, **_legacy_options) -> None:
         self.mouth_threshold, self.eyes_threshold = mouth, eyes
-        self.sustain, self.hold, self.cooldown = sustain, hold, cooldown
+        self.sustain = sustain
         self.good_since: float | None = None
-        self.last_good: float | None = None
-        self.failed_at = float("-inf")
+        self.last_frame_time = 0.0
+        self.face_present = False
+        self.mouth_score = 0.0
+        self.eyes_score = 0.0
         self.granted = False
 
+    @property
+    def hold_elapsed(self) -> float:
+        return 0.0 if self.good_since is None else max(0.0, time.monotonic() - self.good_since)
+
     def fail(self, now: float | None = None) -> bool:
-        now = time.monotonic() if now is None else now
         self.granted = False
         self.good_since = None
-        self.last_good = None
-        self.failed_at = now
+        self.face_present = False
+        self.mouth_score = 0.0
+        self.eyes_score = 0.0
         return False
 
     def update(self, mouth: float, eyes: float, *, face: bool, frame_time: float,
                now: float | None = None) -> bool:
         now = time.monotonic() if now is None else now
-        if not face or now - frame_time > 0.5 or frame_time > now + 0.05:
-            return self.fail(now)
-        good = mouth >= self.mouth_threshold and eyes >= self.eyes_threshold
-        # Hysteresis applies after entry; below either leave threshold cancels.
-        if self.granted:
-            good = mouth >= self.mouth_threshold - 0.15 and eyes >= self.eyes_threshold - 0.15
-        if good:
-            if self.good_since is None:
-                self.good_since = now
-            self.last_good = now
-            if now - self.failed_at >= self.cooldown and now - self.good_since >= self.sustain:
-                self.granted = True
-        elif self.granted and self.last_good is not None and now - self.last_good <= self.hold:
-            self.good_since = None
-        else:
+        # A gap between frames breaks continuity even if the new sample is valid.
+        if self.last_frame_time and frame_time - self.last_frame_time > 0.5:
+            self.fail(now)
+        self.last_frame_time = frame_time
+        fresh = 0 <= now - frame_time <= 0.5
+        self.face_present = bool(face and fresh)
+        self.mouth_score = float(mouth) if self.face_present else 0.0
+        self.eyes_score = float(eyes) if self.face_present else 0.0
+        good = (self.face_present and self.mouth_score >= self.mouth_threshold
+                and self.eyes_score >= self.eyes_threshold)
+        if not good:
             self.granted = False
             self.good_since = None
-        if self.granted and self.last_good is not None and now - self.last_good > self.hold:
-            return self.fail(now)
+            return False
+        if self.good_since is None:
+            self.good_since = now
+        self.granted = now - self.good_since >= self.sustain
         return self.granted
 
 
@@ -74,9 +78,12 @@ class VisionWorker:
         self._camera = None
         self._camera_factory, self._detector = camera_factory, detector
         self.model_path = Path(model_path)
+        self._model_download_attempted = False
         self.gate = GenuineVibeGate()
         self.score = 0.0
         self.quality = 0.0
+        self.face_present = False
+        self.last_exception_text = ""
 
     @property
     def available(self) -> bool:
@@ -84,9 +91,33 @@ class VisionWorker:
 
     @property
     def access_granted(self) -> bool:
-        if self.latest_frame is None or time.monotonic() - self.latest_frame_time > 0.5:
+        return self.access_granted_at(time.monotonic())
+
+    def access_granted_at(self, now: float) -> bool:
+        if (self.camera_state != "CONNECTED" or self.latest_frame is None
+                or now - self.latest_frame_time > 0.5
+                or now < self.latest_frame_time):
+            self.gate.fail(now)
             return False
         return self.gate.granted
+
+    @property
+    def frame_age_ms(self) -> float | None:
+        if self.latest_frame is None or not self.latest_frame_time:
+            return None
+        return max(0.0, (time.monotonic() - self.latest_frame_time) * 1000)
+
+    @property
+    def hold_elapsed(self) -> float:
+        if self.gate.good_since is None:
+            return 0.0
+        return max(0.0, time.monotonic() - self.gate.good_since)
+
+    @property
+    def current_state(self) -> str:
+        if self.access_granted:
+            return "UNLOCKED"
+        return "QUALIFYING" if self.gate.good_since is not None else "LOCKED"
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive(): return
@@ -109,19 +140,35 @@ class VisionWorker:
 
     def evaluate_frame(self, detector, frame, timestamp: float, now: float | None = None) -> bool:
         """Single frame seam shared by the worker and deterministic camera tests."""
+        self.latest_frame = frame
+        self.latest_frame_time = timestamp
         try:
             result = detector(frame)
             mouth, eyes, face = self._blendshape_values(result)
             granted = self.gate.update(mouth, eyes, face=face, frame_time=timestamp, now=now)
             self.score, self.quality = mouth, eyes
+            self.face_present = face
+            self.bus.publish(SmileUpdate(mouth, eyes, "GENUINE" if granted else "NONE"))
             return granted
-        except Exception:
-            self.gate.fail(now)
+        except Exception as error:
+            self._mark_bad_frame(error)
             return False
+
+    def _mark_bad_frame(self, error: Exception | None = None) -> None:
+        self.gate.fail()
+        self.face_present = False
+        self.score = self.quality = 0.0
+        if error is not None:
+            self.last_exception_text = f"{type(error).__name__}: {error}"
+            self.bus.publish(LogLine(f"Vibe detector error: {self.last_exception_text}", "error"))
+        self.bus.publish(SmileUpdate(0.0, 0.0, "NONE"))
 
     def _load_detector(self):
         if self._detector is not None: return self._detector
         if not self.model_path.exists():
+            if self._model_download_attempted:
+                raise RuntimeError("MediaPipe model is unavailable after the download attempt")
+            self._model_download_attempted = True
             try:
                 self.model_path.parent.mkdir(parents=True, exist_ok=True)
                 temporary_model = self.model_path.with_suffix(".download")
@@ -169,55 +216,75 @@ class VisionWorker:
 
     def _run(self) -> None:
         camera = None
+        detector = None
+        cv2 = None
         try:
-            import cv2
-            detector = self._load_detector()
-            self.bus.publish(LogLine("MediaPipe vibe detector ready."))
             while not self._stop.is_set():
-                if camera is None:
-                    camera = self._open_camera(cv2)
-                    self._camera = camera
-                    if camera is None:
-                        self._set_camera_state("MISSING", "No camera. No vibes. No access.")
-                        self.gate.fail()
-                        self._stop.wait(2.0)
-                        continue
-                    self._set_camera_state("CONNECTED", "Camera connected.")
+                stage = "setup"
                 try:
+                    if cv2 is None:
+                        import cv2 as cv2_module
+                        cv2 = cv2_module
+                    if detector is None:
+                        detector = self._load_detector()
+                        self.bus.publish(LogLine("MediaPipe vibe detector ready."))
+                    if camera is None:
+                        stage = "camera_open"
+                        camera = self._open_camera(cv2)
+                        self._camera = camera
+                        if camera is None:
+                            self._set_camera_state("MISSING", "No camera. No vibes. No access.")
+                            self._mark_bad_frame()
+                            self._stop.wait(2.0)
+                            continue
+                        self._set_camera_state("CONNECTED", "Camera connected.")
+
+                    stage = "camera_read"
                     ok, frame = camera.read()
                     if not ok or frame is None:
                         self.latest_frame = None
-                        self.gate.fail()
+                        self.latest_frame_time = 0.0
+                        self._mark_bad_frame()
                         self._set_camera_state("LOST", "No camera. No vibes. No access.")
-                        camera.release(); camera = self._camera = None
+                        camera.release()
+                        camera = self._camera = None
                         self._stop.wait(2.0)
                         continue
                     frame = cv2.flip(frame, 1)
                     timestamp = time.monotonic()
-                    self.latest_frame, self.latest_frame_time = frame, timestamp
+                    if self.latest_frame_time and timestamp - self.latest_frame_time > 0.5:
+                        self.gate.fail(timestamp)
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     mp = __import__("mediapipe")
                     image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                    stage = "detection"
                     result = detector.detect_for_video(image, int(timestamp * 1000))
-                    mouth, eyes, face = self._blendshape_values(result)
-                    self.score, self.quality = mouth, eyes
-                    self.gate.update(mouth, eyes, face=face, frame_time=timestamp)
-                    status = "GENUINE" if self.gate.granted else "NONE"
-                    self.bus.publish(SmileUpdate(mouth, eyes, status))
+                    self.evaluate_frame(lambda _frame: result, frame, timestamp)
+                    self._stop.wait(1 / 30)
                 except Exception as error:
-                    self.latest_frame = None
-                    self.gate.fail()
-                    self.bus.publish(LogLine(f"Vibe detector error: {type(error).__name__}", "error"))
-                    self._set_camera_state("LOST", "No camera. No vibes. No access.")
-                    try: camera.release()
-                    except Exception: pass
-                    camera = self._camera = None
-                    self._stop.wait(2.0)
-        except Exception as error:
-            self.gate.fail()
-            self._set_camera_state("MISSING", f"Vibe detector error: {type(error).__name__}")
-            self.bus.publish(LogLine(f"Vibe detector error: {error}", "error"))
+                    self._mark_bad_frame(error)
+                    if stage == "camera_read":
+                        self._set_camera_state("LOST", "No camera. No vibes. No access.")
+                        if camera is not None:
+                            try:
+                                camera.release()
+                            except Exception:
+                                pass
+                        camera = self._camera = None
+                        self._stop.wait(2.0)
+                    else:
+                        if stage == "setup" and camera is None:
+                            self._set_camera_state(
+                                "MISSING", f"Vibe detector error: {type(error).__name__}")
+                        self._stop.wait(0.25)
         finally:
             if camera is not None:
-                try: camera.release()
-                except Exception: pass
+                try:
+                    camera.release()
+                except Exception:
+                    pass
+            if detector is not None and hasattr(detector, "close"):
+                try:
+                    detector.close()
+                except Exception:
+                    pass
