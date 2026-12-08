@@ -119,6 +119,7 @@ def main() -> None:
 
             if state == "boot" and now_time - started >= 2.0:
                 state = "desktop"
+                desktop.start_checking(now_time)
             if state == "bsod" and now_time - bsod_started >= 1.6:
                 sandbox.reset()
                 memory.reset()
@@ -135,6 +136,8 @@ def main() -> None:
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     running = False
+                    continue
+                if desktop.handle_vibe_dialog_event(event, now_time):
                     continue
                 if desktop.handle_menu_event(
                         event, world, state,
@@ -248,9 +251,6 @@ def main() -> None:
                                 desktop.log(f"{personality.display_name} assigned to {record.name}.")
                                 state = "interrogate"
                                 audio.play("ding")
-            lock_active = not lock_override and not vision.access_granted
-            locked = state == "desktop" and lock_active
-
             for event in bus.drain():
                 if isinstance(event, CameraStatus):
                     camera_message = event.message
@@ -326,6 +326,9 @@ def main() -> None:
                 brain.cancel_pending()
                 ignore_brain_results = True
                 state, selected, selected_key, reply = "desktop", None, None, ""
+
+            desktop.update_vibe_dialog(now_time, lock_override or vision.access_granted)
+            locked = state == "desktop" and not lock_override and not vision.access_granted
 
             if memory.mood.value >= 1.0 and state != "bsod":
                 brain.cancel_pending()

@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import threading
 
 from skillissue95.bus import EventBus
 from skillissue95.vision import GenuineVibeGate, VisionWorker
@@ -96,3 +97,59 @@ def test_detector_exception_fails_closed():
 def test_stale_frame_fails_closed():
     gate = GenuineVibeGate()
     assert not gate.update(0.9, 0.8, face=True, frame_time=0.0, now=0.51)
+
+
+def test_five_seconds_of_failed_fake_feed_can_recover_and_unlock_within_1_2s():
+    worker = VisionWorker(EventBus())
+    worker.camera_state = "CONNECTED"
+    feed = FakeCamera([object() for _ in range(150 + 40)])
+    start = 10.0
+
+    for tick in range(150):  # 150 x 1/30 s = five seconds without a detected face.
+        ok, frame = feed.read()
+        assert ok
+        timestamp = start + tick / 30
+        worker.evaluate_frame(lambda _: SimpleNamespace(face_blendshapes=[]),
+                              frame, timestamp, timestamp)
+        assert not worker.access_granted_at(timestamp)
+
+    first_good = start + 5.0
+    unlocked_at = None
+    for tick in range(40):
+        ok, frame = feed.read()
+        assert ok
+        timestamp = first_good + tick / 30
+        if worker.evaluate_frame(lambda _: face_result(), frame, timestamp, timestamp):
+            unlocked_at = timestamp
+            break
+    assert unlocked_at is not None
+    assert unlocked_at - first_good <= 1.2
+    assert worker.access_granted_at(unlocked_at)
+
+
+def test_any_bad_frame_resets_the_continuous_hold_timer():
+    gate = GenuineVibeGate()
+    for tick in range(10):
+        gate.update(0.9, 0.8, face=True, frame_time=tick / 30, now=tick / 30)
+    assert gate.good_since is not None
+    gate.update(0.9, 0.1, face=True, frame_time=10 / 30, now=10 / 30)
+    assert gate.good_since is None
+    assert not gate.granted
+
+
+def test_worker_stays_alive_after_detector_initialization_exception():
+    worker = VisionWorker(EventBus())
+    attempted = threading.Event()
+
+    def fail_model_load():
+        attempted.set()
+        raise RuntimeError("synthetic detector initialization failure")
+
+    worker._load_detector = fail_model_load
+    worker.start()
+    try:
+        assert attempted.wait(2.0)
+        assert worker._thread is not None and worker._thread.is_alive()
+        assert "synthetic detector initialization failure" in worker.last_exception_text
+    finally:
+        worker.stop()
