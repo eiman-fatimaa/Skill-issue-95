@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import random
 from typing import Any
 
 import pygame
@@ -59,7 +60,7 @@ class Desktop:
         self, surface: pygame.Surface, world: World, memory, sandbox: FileSandbox,
         vision, state: str, selected: str | None, smile_status: str, smile_score: float,
         excuse_input: TextInput, reply: str, camera_message: str, now: int,
-        locked: bool,
+        locked: bool, camera_state: str = "MISSING", debug_enabled: bool = False,
     ) -> None:
         surface.fill(TEAL)
         for body in world.bodies:
@@ -104,10 +105,12 @@ class Desktop:
                                                 int(143 * max(0.0, min(1.0, smile_score))), 13))
         labels = [
             f"Vibe: {smile_status}",
-            f"Smile: {smile_score:.2f}",
+            f"Vibe: {smile_score:.2f}",
             f"Mood: {memory.mood.value:+.2f}",
-            "F1: bypass lock",
+            f"Camera: {camera_state}",
         ]
+        if debug_enabled:
+            labels.append("F1: debug lock toggle")
         for index, label in enumerate(labels):
             image = font(12).render(label, False, BLACK)
             surface.blit(image, (self.vibe_window.rect.x + 153,
@@ -115,13 +118,19 @@ class Desktop:
         cam = font(10).render(camera_message[:48], False, BLACK)
         surface.blit(cam, (self.vibe_window.rect.x + 12, self.vibe_window.rect.bottom - 21))
 
-        self._draw_taskbar(surface, smile_status)
+        self._draw_taskbar(surface, smile_status, camera_state)
         if state in {"interrogate", "thinking", "verdict", "open"}:
             self._draw_dialog(surface, state, selected, excuse_input, reply, now)
         if locked:
-            self._draw_lock(surface)
+            if not hasattr(self, "_lock_started"):
+                self._lock_started = __import__("time").monotonic()
+                self._failure_text = None
+            self._draw_lock(surface, camera_state, camera_message)
+        else:
+            self._lock_started = None
+            self._failure_text = None
 
-    def _draw_taskbar(self, surface: pygame.Surface, smile_status: str) -> None:
+    def _draw_taskbar(self, surface: pygame.Surface, smile_status: str, camera_state: str) -> None:
         rect = pygame.Rect(0, self.height - 38, self.width, 38)
         pygame.draw.rect(surface, FACE, rect)
         draw_bevel(surface, rect)
@@ -132,8 +141,10 @@ class Desktop:
         surface.blit(logo, (start.x + 24, start.y + 6))
         title = font(13).render("Skill Issue 95", False, BLACK)
         surface.blit(title, (96, self.height - 27))
-        pygame.draw.rect(surface, NAVY if smile_status == "GENUINE" else MAROON,
-                         (self.width - 115, self.height - 25, 9, 9))
+        camera_color = OLIVE if camera_state == "CONNECTED" else MAROON if camera_state == "LOST" else DARK
+        pygame.draw.rect(surface, camera_color, (self.width - 128, self.height - 25, 9, 9))
+        state_label = font(9).render(camera_state, False, BLACK)
+        surface.blit(state_label, (self.width - 115, self.height - 26))
         clock = datetime.now().strftime("%I:%M %p")
         time_text = font(12).render(clock, False, BLACK)
         surface.blit(time_text, (self.width - 96, self.height - 27))
@@ -186,9 +197,37 @@ class Desktop:
         if current:
             surface.blit(font(15).render(current, False, BLACK), (x, y))
 
-    def _draw_lock(self, surface) -> None:
+    def _draw_lock(self, surface, camera_state: str, camera_message: str) -> None:
         surface.blit(self.lock_dither, (0, 0))
-        rect = pygame.Rect((self.width - 370) // 2, (self.height - 100) // 2, 370, 100)
-        draw_window(surface, rect, "Vibe Check Failed")
-        label = font(16).render("Please smile to continue.", False, BLACK)
-        surface.blit(label, label.get_rect(center=(rect.centerx, rect.centery + 10)))
+        rect = pygame.Rect((self.width - 370) // 2, (self.height - 170) // 2, 370, 170)
+        draw_window(surface, rect, "Vibe Check")
+        elapsed = __import__("time").monotonic() - self._lock_started
+        evaluating = elapsed < 1.2
+        if evaluating:
+            label_text = "Checking vibes..."
+        else:
+            if self._failure_text is None:
+                self._failure_text = random.choice((
+                    "Vibe check failed.", "Your vibes were reviewed and found lacking.",
+                    "Vibes insufficient. Please try having some.",
+                    "This incident has been logged. Nobody will read it.",
+                ))
+            if camera_message.startswith("Vibe detector error:"):
+                label_text = camera_message[:40]
+            else:
+                label_text = ("No camera. No vibes. No access." if camera_state != "CONNECTED"
+                              else self._failure_text)
+        label = font(16).render(label_text, False, BLACK)
+        surface.blit(label, label.get_rect(center=(rect.centerx, rect.y + 65)))
+        if not evaluating:
+            pygame.draw.circle(surface, MAROON, (rect.x + 34, rect.y + 64), 10)
+            pygame.draw.line(surface, WHITE, (rect.x + 30, rect.y + 60), (rect.x + 38, rect.y + 68), 2)
+            pygame.draw.line(surface, WHITE, (rect.x + 38, rect.y + 60), (rect.x + 30, rect.y + 68), 2)
+        bar = pygame.Rect(rect.x + 28, rect.y + 94, rect.width - 56, 16)
+        pygame.draw.rect(surface, WHITE, bar)
+        draw_bevel(surface, bar, raised=False)
+        amount = min(1.0, elapsed / 1.2)
+        pygame.draw.rect(surface, NAVY, (bar.x + 2, bar.y + 2, int((bar.width - 4) * amount), bar.height - 4))
+        button = pygame.Rect(rect.centerx - 32, rect.y + 119, 64, 26)
+        pygame.draw.rect(surface, FACE, button); draw_bevel(surface, button)
+        surface.blit(font(13).render("OK", False, BLACK), (button.x + 22, button.y + 5))

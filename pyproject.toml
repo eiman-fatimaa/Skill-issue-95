@@ -11,6 +11,7 @@ requires-python = ">=3.10"
 dependencies = [
     "pygame-ce>=2.5",
     "opencv-python>=4.8",
+    "mediapipe>=0.10.14",
     "requests>=2.31",
 ]
 

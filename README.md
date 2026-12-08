@@ -27,12 +27,12 @@ python -m skillissue95.main
 
 ## Camera and privacy
 
-OpenCV tries the default webcam (`CAMERA_INDEX` can select another camera). Haar face, smile, and eye classifiers provide a local-only approximation of smile quality; this build does not download a face model. Camera frames remain in memory and are never saved or sent to the LLM. If the camera is absent or unavailable, the smile lock is disabled and the game remains playable. F1 toggles the lock for debugging.
+OpenCV tries camera indices 0–3 with the Windows DirectShow backend, reconnecting in the background when a feed is lost. MediaPipe Face Landmarker blendshapes enforce the local vibe check; the model is downloaded on first launch if needed. Camera frames remain in memory and are never saved or sent to the LLM. Missing cameras, stale frames, missing faces, and detector errors keep access locked. F1 toggles the lock only when started with `--debug`.
 
 ## Controls
 
 - **Click a file** to make it explain itself; type an excuse and press **Enter**.
-- **F1** toggle smile lock · **F2** undo last file action · **F3** toggle scanlines.
+- **F1** debug lock toggle (requires `--debug`) · **F2** undo last file action · **F3** toggle scanlines.
 - **F12** show the fake crash screen and restore the sandbox.
 - **Space** skip startup calibration · **Esc** close a dialog or quit.
 

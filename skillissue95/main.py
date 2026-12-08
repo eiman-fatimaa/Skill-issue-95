@@ -39,19 +39,8 @@ def _draw_splash(screen: pygame.Surface, elapsed: float) -> None:
                 (bar.x, bar.bottom + 14))
 
 
-def _draw_calibration(screen: pygame.Surface, elapsed: float) -> None:
-    rect = pygame.Rect(WIDTH // 2 - 250, HEIGHT // 2 - 92, 500, 184)
-    draw_window(screen, rect, "Vibe calibration")
-    phase = "Hold a neutral face..." if elapsed < 3 else "Now, show a genuine smile."
-    screen.blit(font(18).render("The Folder Service is learning your face.", False, BLACK),
-                (rect.x + 24, rect.y + 58))
-    screen.blit(font(18, bold=True).render(phase, False, BLACK),
-                (rect.x + 24, rect.y + 90))
-    screen.blit(font(13).render("SPACE: skip calibration", False, BLACK),
-                (rect.x + 24, rect.y + 137))
-
-
 def main() -> None:
+    debug_enabled = "--debug" in sys.argv[1:]
     pygame.init()
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
     pygame.display.set_caption(TITLE)
@@ -78,12 +67,12 @@ def main() -> None:
     lock_override = False
     camera_message = "Checking camera..."
     smile_status, smile_score = "NONE", 0.0
+    camera_state = "MISSING"
     state = "boot"
     selected: str | None = None
     selected_key: str | None = None
     reply = ""
     started = time.monotonic()
-    calibration_started = 0.0
     bsod_started = 0.0
     last_warning = False
     ignore_brain_results = False
@@ -121,17 +110,7 @@ def main() -> None:
             mouse = pygame.mouse.get_pos()
 
             if state == "boot" and now_time - started >= 2.0:
-                state = "calibrate"
-                calibration_started = now_time
-                vision.set_calibration_phase("neutral")
-
-            if state == "calibrate":
-                calibration_elapsed = now_time - calibration_started
-                if calibration_elapsed >= 3.0:
-                    vision.set_calibration_phase("smile")
-                if calibration_elapsed >= 6.0:
-                    vision.finish_calibration()
-                    state = "desktop"
+                state = "desktop"
             if state == "bsod" and now_time - bsod_started >= 1.6:
                 sandbox.reset()
                 memory.reset()
@@ -157,8 +136,9 @@ def main() -> None:
                         audio.play("glitch")
                         continue
                     if event.key == pygame.K_F1:
-                        lock_override = not lock_override
-                        desktop.log(f"Vibe lock {'bypassed' if lock_override else 'enabled'}")
+                        if debug_enabled:
+                            lock_override = not lock_override
+                            desktop.log(f"Vibe lock {'bypassed' if lock_override else 'enabled'}")
                         continue
                     if event.key == pygame.K_F2:
                         if brain.busy:
@@ -199,10 +179,6 @@ def main() -> None:
                         else:
                             running = False
                         continue
-                    if state == "calibrate" and event.key == pygame.K_SPACE:
-                        vision.finish_calibration()
-                        state = "desktop"
-                        continue
                     if state == "interrogate":
                         if event.key == pygame.K_RETURN:
                             if selected and text_input.text.strip():
@@ -239,7 +215,7 @@ def main() -> None:
                 if desktop.handle_window_event(event):
                     continue
                 if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                    if state == "desktop" and not start_menu and not (vision.available and not lock_override and smile_status == "NONE"):
+                    if state == "desktop" and not start_menu and not (not lock_override and not vision.access_granted):
                         if desktop.log_window.rect.collidepoint(event.pos) or desktop.vibe_window.rect.collidepoint(event.pos):
                             continue
                         body = world.body_at(*event.pos)
@@ -251,15 +227,13 @@ def main() -> None:
                                 text_input = TextInput()
                                 state = "interrogate"
                                 audio.play("ding")
-            if vision.available and not lock_override:
-                lock_active = smile_status == "NONE"
-            else:
-                lock_active = False
+            lock_active = not lock_override and not vision.access_granted
             locked = state == "desktop" and lock_active
 
             for event in bus.drain():
                 if isinstance(event, CameraStatus):
                     camera_message = event.message
+                    camera_state = event.state
                     desktop.log(event.message)
                 elif isinstance(event, SmileUpdate):
                     smile_status, smile_score = event.status, event.score
@@ -317,6 +291,12 @@ def main() -> None:
             if ignore_brain_results and not brain.busy:
                 ignore_brain_results = False
 
+            if (not lock_override and not vision.access_granted
+                    and state in {"interrogate", "thinking", "verdict", "open"}):
+                brain.cancel_pending()
+                ignore_brain_results = True
+                state, selected, selected_key, reply = "desktop", None, None, ""
+
             if memory.mood.value >= 1.0 and state != "bsod":
                 brain.cancel_pending()
                 ignore_brain_results = True
@@ -332,15 +312,13 @@ def main() -> None:
 
             if state == "boot":
                 _draw_splash(screen, now_time - started)
-            elif state == "calibrate":
-                screen.fill(TEAL)
-                _draw_calibration(screen, now_time - calibration_started)
             elif state == "bsod":
                 effects.draw_bsod(screen, now_time - bsod_started)
             else:
                 desktop.draw(
                     screen, world, memory, sandbox, vision, state, selected, smile_status,
                     smile_score, text_input, reply, camera_message, now_ticks, locked,
+                    camera_state=camera_state, debug_enabled=debug_enabled,
                 )
                 if start_menu:
                     menu = pygame.Rect(4, HEIGHT - 220, 205, 180)
@@ -368,7 +346,7 @@ def main() -> None:
                 effects.draw(screen, scanlines)
 
             offset = effects.offset()
-            if offset != (0, 0) and state not in {"boot", "calibrate", "bsod"}:
+            if offset != (0, 0) and state not in {"boot", "bsod"}:
                 frame = screen.copy()
                 screen.fill(TEAL)
                 screen.blit(frame, offset)

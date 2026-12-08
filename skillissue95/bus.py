@@ -51,6 +51,7 @@ class LogLine:
 class CameraStatus:
     available: bool
     message: str
+    state: str = "MISSING"
 
 
 class EventBus:
