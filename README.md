@@ -15,7 +15,7 @@
 
 ## About the Game
 
-**Skill Issue 95** is a Windows 98-inspired desktop game in which ordinary files become sarcastic, evasive, and oddly judgmental. Catch an icon, make a convincing case, and satisfy the webcam-powered vibe check to earn access.
+**Skill Issue 95** is a Windows 95-inspired desktop game in which ordinary files become sarcastic, evasive, and oddly judgmental. Catch an icon, make a convincing case, and satisfy the webcam-powered vibe check to earn access.
 
 The game combines:
 
